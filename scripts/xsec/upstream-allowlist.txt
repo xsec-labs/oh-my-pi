@@ -53,3 +53,5 @@ packages/coding-agent/src/session/stream-guards.ts 13 packages/coding-agent/test
 packages/agent/src/agent-loop.ts 19 packages/agent/test/agent-loop.test.ts
 packages/agent/src/agent.ts 10 packages/agent/test/agent-loop.test.ts
 packages/agent/src/types.ts 14 packages/agent/test/agent-loop.test.ts
+# The thinking/prose loop guard (model.loopGuard.enabled) is off by default: the model's own output limit bounds a repeating stream, and the guard's near-duplicate check aborted long legitimate thinking with "Thinking loop detected". One default value; the tool-call loop guard (model.toolCallLoopGuard.*) stays on. test/xsec/thinking-loop-off.test.ts covers it.
+packages/coding-agent/src/session/settings.ts 4 packages/coding-agent/test/settings-stream-fn.test.ts packages/coding-agent/test/agent-session-tool-call-loop-guard.test.ts

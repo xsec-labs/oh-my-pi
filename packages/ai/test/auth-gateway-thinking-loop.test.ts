@@ -27,15 +27,13 @@ afterEach(() => {
 });
 
 describe("auth-gateway non-streaming thinking-loop retries", () => {
-	it("returns an error after three guarded looping attempts", async () => {
+	it("passes looping thinking streams through without aborting as a thinking-loop stall", async () => {
 		registerMockApi();
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-thinking-loop-"));
 		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
 		storage.keys.setRuntime("openrouter", "test-key");
 		const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-		for (let i = 0; i < 4; i++) {
-			mock.push({ content: [{ type: "thinking", thinking: loopThinking() }, "Unreachable cooked answer."] });
-		}
+		mock.push({ content: [{ type: "thinking", thinking: loopThinking() }, "Completed answer."] });
 		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const handle = startAuthGateway({
 			bind: "127.0.0.1:0",
@@ -54,11 +52,12 @@ describe("auth-gateway non-streaming thinking-loop retries", () => {
 					stream: false,
 				}),
 			});
-			const body = (await res.json()) as { error?: unknown };
+			const body = (await res.json()) as { choices?: Array<{ message?: { content?: string } }>; error?: unknown };
 
-			expect(res.status).toBe(502);
-			expect(body.error).toBeDefined();
-			expect(mock.calls).toHaveLength(3);
+			expect(res.status).toBe(200);
+			expect(body.error).toBeUndefined();
+			expect(body.choices?.[0]?.message?.content).toBe("Completed answer.");
+			expect(mock.calls).toHaveLength(1);
 			expect(mock.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
 		} finally {
 			waitSpy.mockRestore();

@@ -61,6 +61,11 @@ function chunkedThinkingLoopStream(model: Model<Api>, options?: SimpleStreamOpti
 			inner.push({ type: "thinking_delta", contentIndex: 0, delta, partial });
 		}
 		inner.push({ type: "thinking_end", contentIndex: 0, content: thinking.thinking, partial });
+		const text: TextContent = { type: "text", text: "Answer after repeating thinking." };
+		partial.content.push(text);
+		inner.push({ type: "text_start", contentIndex: 1, partial });
+		inner.push({ type: "text_delta", contentIndex: 1, delta: text.text, partial });
+		inner.push({ type: "text_end", contentIndex: 1, content: text.text, partial });
 		inner.push({ type: "done", reason: "stop", message: partial });
 	});
 	return withThinkingLoopGuard(model, options, () => inner);
@@ -132,7 +137,7 @@ describe("AgentSession thinking-loop retry", () => {
 		authStorage.close();
 	});
 
-	it("drops a chunked thinking-loop error and retries the turn", async () => {
+	it("passes a chunked repeating-thinking turn through without aborting or retrying", async () => {
 		const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
 		const calls: string[] = [];
 		const agent = new Agent({
@@ -145,9 +150,7 @@ describe("AgentSession thinking-loop retry", () => {
 			},
 			streamFn: (requestedModel, _context: Context, options?: SimpleStreamOptions) => {
 				calls.push(`${requestedModel.provider}/${requestedModel.id}`);
-				return calls.length === 1
-					? chunkedThinkingLoopStream(requestedModel, options)
-					: successStream(requestedModel);
+				return chunkedThinkingLoopStream(requestedModel, options);
 			},
 		});
 		const settings = Settings.isolated({
@@ -174,21 +177,18 @@ describe("AgentSession thinking-loop retry", () => {
 			if (event.type === "auto_retry_end") retryEndEvents.push(event);
 		});
 
-		await session.prompt("Trigger thinking loop once");
+		await session.prompt("Trigger repeating thinking once");
 		await session.waitForIdle();
 
-		expect(calls).toEqual(["openrouter/google/gemini-3.5-flash", "openrouter/google/gemini-3.5-flash"]);
-		expect(retryStartEvents).toHaveLength(1);
-		expect(AIError.is(retryStartEvents[0].errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({ type: "auto_retry_end", success: true, attempt: 1 });
-		expect(retryEndEvents[0].retryErrors).toBeArray();
+		expect(calls).toEqual(["openrouter/google/gemini-3.5-flash"]);
+		expect(retryStartEvents).toHaveLength(0);
+		expect(retryEndEvents).toHaveLength(0);
 		const assistants = session.agent.state.messages.filter(
 			(message): message is AssistantMessage => message.role === "assistant",
 		);
 		expect(assistants).toHaveLength(1);
 		expect(assistants[0].stopReason).toBe("stop");
-		expect(assistants[0].content).toEqual([{ type: "text", text: "Recovered after retry." }]);
+		expect(assistants[0].content.some(block => block.type === "thinking")).toBe(true);
 		expect(assistants[0].errorMessage).toBeUndefined();
 	});
 

@@ -53,3 +53,9 @@ packages/coding-agent/src/session/stream-guards.ts 13 packages/coding-agent/test
 packages/agent/src/agent-loop.ts 19 packages/agent/test/agent-loop.test.ts
 packages/agent/src/agent.ts 10 packages/agent/test/agent-loop.test.ts
 packages/agent/src/types.ts 14 packages/agent/test/agent-loop.test.ts
+# Thinking-loop stream detection is disabled in the fork (tool-call loop detection stays active): loopGuardLevel returns "off", guardThinkingLoopStream passes through, model.loopGuard.enabled defaults to false, and the tests asserting the old default abort behavior are updated.
+packages/ai/src/utils/thinking-loop.ts 14 packages/ai/test/thinking-loop.test.ts packages/ai/test/auth-gateway-thinking-loop.test.ts
+packages/ai/test/thinking-loop.test.ts 458 packages/ai/test/thinking-loop.test.ts
+packages/ai/test/auth-gateway-thinking-loop.test.ts 15 packages/ai/test/auth-gateway-thinking-loop.test.ts
+packages/coding-agent/src/session/settings.ts 2 packages/coding-agent/test/settings-stream-fn.test.ts packages/coding-agent/test/agent-session-gemini-header-interrupt.test.ts
+packages/coding-agent/test/agent-session-thinking-loop-retry.test.ts 24 packages/coding-agent/test/agent-session-thinking-loop-retry.test.ts

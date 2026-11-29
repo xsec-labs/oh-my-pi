@@ -317,7 +317,8 @@ export const cfgExternalThinking = register({
 export const cfgModelLoopGuardEnabled = register({
 	id: "model.loopGuard.enabled",
 	type: "boolean",
-	default: true,
+	// xsec: off by default; tool-call repeat detection (model.toolCallLoopGuard.*) stays on.
+	default: false,
 	// Kill switch shared with pi-ai's stream-level guard (`utils/thinking-loop.ts`); only `1` disables.
 	env: { name: "PI_NO_THINKING_LOOP_GUARD", parse: raw => (raw === "1" ? false : undefined) },
 	ui: {

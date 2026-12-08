@@ -132,6 +132,12 @@ export interface BashExecutorOptions {
 	/** Keeps the raw output bytes in a file before any decoding or sanitizing. */
 	rawSpill?: BashRawSpillOptions;
 	/**
+	 * Receives the raw output file's report once the native run settles. Set only
+	 * when `rawSpill` was given. A timeout or abort returns before the native run
+	 * settles, so the callback may run after `executeBash` has returned.
+	 */
+	onRawSpill?: (report: BashRawSpillReport) => void;
+	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
 	 * via the session's `ArtifactManager`). The returned id is spliced into
@@ -167,8 +173,6 @@ export interface BashResult extends OutputSummary {
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
 	minimized?: MinimizedMeta;
-	/** Where the raw output went; set when `rawSpill` was given and the run completed. */
-	rawSpill?: BashRawSpillReport;
 	workingDir?: string;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
 	images?: ImageContent[];
@@ -955,6 +959,13 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				}
 			},
 		);
+		// The native run can settle after a timeout or abort has already returned; the raw file is reported then.
+		void runPromise.then(
+			result => {
+				if (result.rawSpill) options?.onRawSpill?.(result.rawSpill);
+			},
+			() => undefined,
+		);
 		options?.onStart?.(() => executionShell.pids());
 
 		const winner = await Promise.race<
@@ -1061,7 +1072,6 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			cancelled: false,
 			workingDir: winner.result.workingDir,
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
-			...(winner.result.rawSpill ? { rawSpill: winner.result.rawSpill } : {}),
 			...settleTrace(),
 			...(await dump()),
 		};

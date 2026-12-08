@@ -54,9 +54,13 @@ pub mod output_decode;
 mod paths;
 pub mod process;
 pub mod proctree;
-pub mod raw_spill;
 pub mod shell;
 pub mod taps;
+
+/// Fork-owned additions to the shell crate.
+pub mod xsec {
+	pub mod raw_spill;
+}
 
 #[cfg(windows)]
 pub mod windows;

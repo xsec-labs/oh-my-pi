@@ -2,14 +2,17 @@
 //! they are decoded or sanitized, so the exact output survives for later
 //! verification.
 //!
-//! The file is created with mode 0600 and never replaces an existing file.
+//! The file is created with mode 0600 and never replaces an existing file. A
+//! missing parent directory is created with mode 0700; an existing one is left
+//! alone. On Windows only the default ACL of the directory applies; the mode
+//! bits are unix-only.
 //! Bytes are hashed as they are written; the report carries the sha256 of the
 //! bytes that were kept, not of the whole output when the cap cut it short.
 
 use std::{
-	fs::{File, OpenOptions},
-	io::Write as _,
-	path::PathBuf,
+	fs::{self, File, OpenOptions},
+	io::{self, Write as _},
+	path::{Path, PathBuf},
 	sync::Arc,
 };
 
@@ -50,6 +53,8 @@ pub struct RawSpillReport {
 pub struct RawSpill {
 	path:      String,
 	max_bytes: u64,
+	/// This spill created the file, so [`RawSpill::discard`] may delete it.
+	created:   bool,
 	state:     Mutex<State>,
 }
 
@@ -69,21 +74,16 @@ impl RawSpill {
 	/// Creates the file, or records why it could not be created. Either way the
 	/// run goes on; the failure is reported in [`RawSpillReport::error`].
 	pub fn create(options: &RawSpillOptions) -> Self {
-		let mut open = OpenOptions::new();
-		open.write(true).create_new(true);
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::OpenOptionsExt as _;
-			open.mode(0o600);
-		}
-		let (file, error) = match open.open(&options.path) {
+		let (file, error) = match open_new(&options.path) {
 			Ok(file) => (Some(file), None),
 			Err(err) => (None, Some(err.to_string())),
 		};
+		let created = file.is_some();
 		Self {
-			path:      options.path.display().to_string(),
+			path: options.path.display().to_string(),
 			max_bytes: options.max_bytes,
-			state:     Mutex::new(State {
+			created,
+			state: Mutex::new(State {
 				file,
 				hasher: Sha256::new(),
 				bytes: 0,
@@ -130,6 +130,21 @@ impl RawSpill {
 		}
 	}
 
+	/// Records that the command was cancelled or timed out. Its output is
+	/// incomplete even when the pipe reached end-of-file after the kill.
+	pub fn mark_stopped(&self) {
+		self.state.lock().cut = true;
+	}
+
+	/// Deletes the file when this spill created it, for a run that ends without
+	/// a report. A file that was never created is left alone.
+	pub fn discard(&self) {
+		self.state.lock().file = None;
+		if self.created {
+			let _ = fs::remove_file(&self.path);
+		}
+	}
+
 	/// Closes the file and reports what it holds. Call once the run's readers
 	/// have finished.
 	pub fn report(&self) -> RawSpillReport {
@@ -151,6 +166,47 @@ impl RawSpill {
 			complete: state.eof && !state.cut && !state.truncated && state.error.is_none(),
 			error: state.error.clone(),
 		}
+	}
+}
+
+/// Opens a new spill file. A missing parent directory is created once, with
+/// mode 0700; a file that already exists is never replaced.
+fn open_new(path: &Path) -> io::Result<File> {
+	match open_file(path) {
+		Err(err) if err.kind() == io::ErrorKind::NotFound => {
+			if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+				create_private_dir(parent)?;
+			}
+			open_file(path)
+		},
+		result => result,
+	}
+}
+
+fn open_file(path: &Path) -> io::Result<File> {
+	let mut open = OpenOptions::new();
+	open.write(true).create_new(true);
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::OpenOptionsExt as _;
+		open.mode(0o600);
+	}
+	open.open(path)
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+	#[cfg(unix)]
+	let builder = {
+		use std::os::unix::fs::DirBuilderExt as _;
+		let mut builder = fs::DirBuilder::new();
+		builder.mode(0o700);
+		builder
+	};
+	#[cfg(not(unix))]
+	let builder = fs::DirBuilder::new();
+	match builder.create(dir) {
+		Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+		result => result,
 	}
 }
 

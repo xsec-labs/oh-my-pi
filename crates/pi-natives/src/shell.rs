@@ -23,7 +23,9 @@ use pi_shell::{
 	ShellRunOptions as CoreShellRunOptions, ShellRunResult as CoreShellRunResult,
 	bash::trace::viz::{self, model},
 	execute_shell as core_execute_shell, minimizer,
-	raw_spill::{RawSpillOptions as CoreRawSpillOptions, RawSpillReport as CoreRawSpillReport},
+	xsec::raw_spill::{
+		RawSpillOptions as CoreRawSpillOptions, RawSpillReport as CoreRawSpillReport,
+	},
 };
 
 use self::vfs::ShellFilesystem;

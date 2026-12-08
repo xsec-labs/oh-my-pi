@@ -55,3 +55,11 @@ packages/agent/src/agent.ts 10 packages/agent/test/agent-loop.test.ts
 packages/agent/src/types.ts 14 packages/agent/test/agent-loop.test.ts
 # The thinking/prose loop guard (model.loopGuard.enabled) is off by default: the model's own output limit bounds a repeating stream, and the guard's near-duplicate check aborted long legitimate thinking with "Thinking loop detected". One default value; the tool-call loop guard (model.toolCallLoopGuard.*) stays on. test/xsec/thinking-loop-off.test.ts covers it.
 packages/coding-agent/src/session/settings.ts 4 packages/coding-agent/test/settings-stream-fn.test.ts packages/coding-agent/test/agent-session-tool-call-loop-guard.test.ts
+# The bash raw spill (crates/pi-shell/src/xsec/raw_spill.rs) keeps a run's bytes on disk before the lossy decode. Shell::run in shell.rs calls it and discards the spill when the run errors; lib.rs exports the module; the napi binding in pi-natives shell.rs, its typings in index.d.ts and the Cargo manifests carry the report to bash-executor.ts, which passes it to the onRawSpill option. Rust budgets cover whole files, not only call lines, because the shell's run path is the hook point.
+Cargo.lock 1 packages/natives/test/native.test.ts
+crates/pi-shell/Cargo.toml 1 packages/natives/test/native.test.ts
+crates/pi-shell/src/lib.rs 5 packages/natives/test/native.test.ts
+crates/pi-shell/src/shell.rs 77 packages/natives/test/native.test.ts
+crates/pi-natives/src/shell.rs 57 packages/natives/test/native.test.ts
+packages/natives/native/index.d.ts 31 packages/natives/test/native.test.ts
+packages/coding-agent/src/exec/bash-executor.ts 33 packages/coding-agent/test/bash-failure-result.test.ts packages/coding-agent/test/bash-job-lifecycle.test.ts packages/coding-agent/test/bash-session-state.test.ts

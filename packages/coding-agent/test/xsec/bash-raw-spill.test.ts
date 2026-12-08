@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { type BashRawSpillReport, type BashResult, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 const MIB = 1024 * 1024;
@@ -49,6 +49,23 @@ describe("bash raw spill", () => {
 		}
 	});
 
+	// Runs a command with a raw spill and collects every report it delivers.
+	// A run that finishes normally delivers its report before `executeBash` returns.
+	async function runWithSpill(
+		command: string,
+		rawSpill: { path: string; maxBytes: number },
+		timeout = 120_000,
+	): Promise<{ result: BashResult; reports: BashRawSpillReport[] }> {
+		const reports: BashRawSpillReport[] = [];
+		const result = await executeBash(command, {
+			cwd: tempDir,
+			timeout,
+			rawSpill,
+			onRawSpill: report => reports.push(report),
+		});
+		return { result, reports };
+	}
+
 	// Each sample is a file the command prints back with `cat`, so the bytes the
 	// command emits are exactly the fixture bytes. The raw file must hash to the
 	// same sha256 as the fixture, before any decoding or sanitizing.
@@ -61,13 +78,13 @@ describe("bash raw spill", () => {
 		const fixture = path.join(tempDir, `${name}.dat`);
 		fs.writeFileSync(fixture, bytes);
 		const spillPath = path.join(tempDir, `${name}.raw`);
-		const result = await executeBash(`cat '${fixture}'${shellTail}`, {
-			cwd: tempDir,
-			timeout: 120_000,
-			rawSpill: { path: spillPath, maxBytes: RAW_CAP },
+		const { result, reports } = await runWithSpill(`cat '${fixture}'${shellTail}`, {
+			path: spillPath,
+			maxBytes: RAW_CAP,
 		});
 		expect(result.exitCode).toBe(expectedExitCode);
-		const report = result.rawSpill;
+		expect(reports).toHaveLength(1);
+		const [report] = reports;
 		expect(report).toBeDefined();
 		if (!report) return;
 		expect(report.path).toBe(spillPath);
@@ -135,12 +152,8 @@ describe("bash raw spill", () => {
 		fs.writeFileSync(fixture, bytes);
 		const spillPath = path.join(tempDir, "cap.raw");
 		const cap = 1000;
-		const result = await executeBash(`cat '${fixture}'`, {
-			cwd: tempDir,
-			timeout: 60_000,
-			rawSpill: { path: spillPath, maxBytes: cap },
-		});
-		const report = result.rawSpill;
+		const { reports } = await runWithSpill(`cat '${fixture}'`, { path: spillPath, maxBytes: cap }, 60_000);
+		const [report] = reports;
 		expect(report).toBeDefined();
 		if (!report) return;
 		expect(report.truncated).toBe(true);
@@ -154,12 +167,8 @@ describe("bash raw spill", () => {
 	it("refuses to replace a file that already exists and says why", async () => {
 		const spillPath = path.join(tempDir, "existing.raw");
 		fs.writeFileSync(spillPath, "keep me");
-		const result = await executeBash("printf 'output'", {
-			cwd: tempDir,
-			timeout: 60_000,
-			rawSpill: { path: spillPath, maxBytes: RAW_CAP },
-		});
-		const report = result.rawSpill;
+		const { reports } = await runWithSpill("printf 'output'", { path: spillPath, maxBytes: RAW_CAP }, 60_000);
+		const [report] = reports;
 		expect(report).toBeDefined();
 		if (!report) return;
 		expect(report.complete).toBe(false);
@@ -168,9 +177,72 @@ describe("bash raw spill", () => {
 		expect(fs.readFileSync(spillPath, "utf8")).toBe("keep me");
 	});
 
-	it("reports no raw file when the option is not given", async () => {
-		const result = await executeBash("printf 'output'", { cwd: tempDir, timeout: 60_000 });
-		expect(result.rawSpill).toBeUndefined();
+	it("creates a missing parent directory with mode 0700 and writes the file there", async () => {
+		const parent = path.join(tempDir, "raw-parent");
+		const spillPath = path.join(parent, "out.raw");
+		const { reports } = await runWithSpill("printf 'output'", { path: spillPath, maxBytes: RAW_CAP }, 60_000);
+		const [report] = reports;
+		expect(report).toBeDefined();
+		if (!report) return;
+		expect(report.complete).toBe(true);
+		expect(report.error ?? null).toBeNull();
+		expect(fs.readFileSync(spillPath, "utf8")).toBe("output");
+		if (process.platform !== "win32") {
+			expect(fs.statSync(parent).mode & 0o777).toBe(0o700);
+		}
+	});
+
+	it("reports the raw file of a run that timed out, even after executeBash returned", async () => {
+		const spillPath = path.join(tempDir, "timeout.raw");
+		const delivered = Promise.withResolvers<BashRawSpillReport>();
+		const result = await executeBash("printf 'before'; sleep 30", {
+			cwd: tempDir,
+			timeout: 1_000,
+			rawSpill: { path: spillPath, maxBytes: RAW_CAP },
+			onRawSpill: delivered.resolve,
+		});
+		expect(result.timedOut).toBe(true);
+		const report = await delivered.promise;
+		const onDisk = fs.readFileSync(spillPath);
+		expect(onDisk.toString("utf8")).toBe("before");
+		expect(report.bytes).toBe(onDisk.length);
+		expect(report.sha256).toBe(sha256(onDisk));
+		expect(report.complete).toBe(false);
+	}, 60_000);
+
+	it("reports the raw file of a run that was aborted, even after executeBash returned", async () => {
+		const spillPath = path.join(tempDir, "abort.raw");
+		const delivered = Promise.withResolvers<BashRawSpillReport>();
+		const controller = new AbortController();
+		const abortTimer = setTimeout(() => controller.abort(), 500);
+		try {
+			const result = await executeBash("printf 'before'; sleep 30", {
+				cwd: tempDir,
+				timeout: 60_000,
+				signal: controller.signal,
+				rawSpill: { path: spillPath, maxBytes: RAW_CAP },
+				onRawSpill: delivered.resolve,
+			});
+			expect(result.cancelled).toBe(true);
+		} finally {
+			clearTimeout(abortTimer);
+		}
+		const report = await delivered.promise;
+		const onDisk = fs.readFileSync(spillPath);
+		expect(onDisk.toString("utf8")).toBe("before");
+		expect(report.bytes).toBe(onDisk.length);
+		expect(report.sha256).toBe(sha256(onDisk));
+		expect(report.complete).toBe(false);
+	}, 60_000);
+
+	it("delivers no raw report when the option is not given", async () => {
+		const reports: BashRawSpillReport[] = [];
+		const result = await executeBash("printf 'output'", {
+			cwd: tempDir,
+			timeout: 60_000,
+			onRawSpill: report => reports.push(report),
+		});
+		expect(reports).toHaveLength(0);
 		expect(result.output).toContain("output");
 	});
 });

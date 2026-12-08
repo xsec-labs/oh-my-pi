@@ -33,13 +33,13 @@ use crate::{
 	git::is_git_repo_location_var,
 	minimizer,
 	output_decode::CaptureDecoder,
-	raw_spill::{RawSpill, RawSpillOptions, RawSpillReader, RawSpillReport},
 	session::{
 		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
 		SessionError,
 	},
 	taps::PipeTaps,
 	vfs::VfsFs,
+	xsec::raw_spill::{RawSpill, RawSpillOptions, RawSpillReader, RawSpillReport},
 };
 
 /// A live engine session and the filesystem it runs on.
@@ -321,7 +321,7 @@ impl Shell {
 			trace:      options.trace,
 			raw_spill:  raw_spill.clone(),
 		};
-		let mut result = run_shell_session(
+		let outcome = run_shell_session(
 			self.session.clone(),
 			self.abort_state.clone(),
 			self.active.clone(),
@@ -330,7 +330,23 @@ impl Shell {
 			on_chunk,
 			&mut cancel_token,
 		)
-		.await?;
+		.await;
+		let mut result = match outcome {
+			Ok(result) => result,
+			Err(err) => {
+				// No report reaches the caller on this path, so the file must not
+				// stay behind.
+				if let Some(spill) = &raw_spill {
+					spill.discard();
+				}
+				return Err(err);
+			},
+		};
+		if result.cancelled || result.timed_out {
+			if let Some(spill) = &raw_spill {
+				spill.mark_stopped();
+			}
+		}
 		result.raw_spill = raw_spill.map(|spill| spill.report());
 		Ok(result)
 	}

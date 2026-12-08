@@ -205,6 +205,8 @@ jobs:
               name: pi-natives-linux-x64
               path: packages/natives/native/*.node
               if-no-files-found: error
+              # Without this, re-running the whole run fails here on the name the first attempt uploaded.
+              overwrite: true
               retention-days: 1
          - name: Fork coding-agent tests
            run: |

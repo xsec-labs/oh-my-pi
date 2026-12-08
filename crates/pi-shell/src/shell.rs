@@ -33,6 +33,7 @@ use crate::{
 	git::is_git_repo_location_var,
 	minimizer,
 	output_decode::CaptureDecoder,
+	raw_spill::{RawSpill, RawSpillOptions, RawSpillReader, RawSpillReport},
 	session::{
 		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
 		SessionError,
@@ -165,6 +166,8 @@ struct ShellRunConfig {
 	pipe_taps:  Option<Arc<PipeTaps>>,
 	/// Folds the run's engine events.
 	trace:      Option<Arc<RunTrace>>,
+	/// Keeps the run's raw output bytes before any decoding.
+	raw_spill:  Option<Arc<RawSpill>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -180,6 +183,8 @@ pub struct ShellRunOptions {
 	/// Folds the run's engine events into a live model of `command`
 	/// (built over the same command text).
 	pub trace:      Option<Arc<RunTrace>>,
+	/// Writes the run's raw output bytes to a file before any decoding.
+	pub raw_spill:  Option<RawSpillOptions>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -198,6 +203,9 @@ pub struct ShellRunResult {
 	pub timed_out:   bool,
 	pub minimized:   Option<MinimizerResult>,
 	pub working_dir: Option<String>,
+	/// The run's raw output file, when `ShellRunOptions::raw_spill` asked for
+	/// one.
+	pub raw_spill:   Option<RawSpillReport>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -299,6 +307,10 @@ impl Shell {
 		on_chunk: Option<Sender<String>>,
 		mut cancel_token: CancelToken,
 	) -> Result<ShellRunResult> {
+		let raw_spill = options
+			.raw_spill
+			.as_ref()
+			.map(|spill| Arc::new(RawSpill::create(spill)));
 		let run_config = ShellRunConfig {
 			command:    options.command,
 			cwd:        options.cwd,
@@ -307,8 +319,9 @@ impl Shell {
 			filesystem: options.filesystem,
 			pipe_taps:  options.pipe_taps,
 			trace:      options.trace,
+			raw_spill:  raw_spill.clone(),
 		};
-		run_shell_session(
+		let mut result = run_shell_session(
 			self.session.clone(),
 			self.abort_state.clone(),
 			self.active.clone(),
@@ -317,7 +330,9 @@ impl Shell {
 			on_chunk,
 			&mut cancel_token,
 		)
-		.await
+		.await?;
+		result.raw_spill = raw_spill.map(|spill| spill.report());
+		Ok(result)
 	}
 
 	pub async fn abort(&self) {
@@ -382,6 +397,7 @@ pub async fn execute_shell(
 		filesystem: None,
 		pipe_taps: None,
 		trace: None,
+		raw_spill: None,
 	};
 	run_shell_oneshot(config, run_config, on_chunk, cancel_token).await
 }
@@ -423,6 +439,7 @@ pub async fn execute_shell_streams(
 		filesystem: None,
 		pipe_taps:  None,
 		trace:      None,
+		raw_spill:  None,
 	};
 	run_shell_oneshot_streams(config, run_config, streams, cancel_token).await
 }
@@ -468,6 +485,7 @@ impl CommandResult {
 			timed_out:   false,
 			minimized:   self.minimized,
 			working_dir: Some(self.working_dir),
+			raw_spill:   None,
 		}
 	}
 }
@@ -480,6 +498,7 @@ const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 		timed_out:   matches!(reason, AbortReason::Timeout),
 		minimized:   None,
 		working_dir: None,
+		raw_spill:   None,
 	}
 }
 
@@ -1422,6 +1441,7 @@ async fn run_shell_command_once(
 	let reader_cancel = CancellationToken::new();
 	let (activity_tx, activity_rx) = flume::bounded::<()>(1);
 	let reader_callback = on_chunk;
+	let raw_spill = scope.options.raw_spill.clone();
 	let mut reader_handle = tokio::spawn({
 		let reader_cancel = reader_cancel.clone();
 		async move {
@@ -1433,13 +1453,20 @@ async fn run_shell_command_once(
 						reader_cancel,
 						activity_tx,
 						max_capture_bytes,
+						raw_spill,
 					)
 					.await;
 					Result::<OutputRead>::Ok(OutputRead::Buffered(output))
 				},
 				CommandCaptureMode::Streaming => {
-					Box::pin(read_output(reader_file, reader_callback, reader_cancel, activity_tx))
-						.await;
+					Box::pin(read_output(
+						reader_file,
+						reader_callback,
+						reader_cancel,
+						activity_tx,
+						raw_spill,
+					))
+					.await;
 					Result::<OutputRead>::Ok(OutputRead::Streaming)
 				},
 			}
@@ -1783,10 +1810,12 @@ async fn read_output(
 	on_chunk: Option<Sender<String>>,
 	cancel_token: CancellationToken,
 	activity: Sender<()>,
+	raw_spill: Option<Arc<RawSpill>>,
 ) {
 	const BUF: usize = 65536;
 	let mut buf = vec![0u8; BUF];
 	let mut decoder = CaptureDecoder::new();
+	let mut spill = RawSpillReader::new(raw_spill);
 
 	#[cfg(unix)]
 	let Ok(reader) = register_nonblocking_pipe(reader) else {
@@ -1807,7 +1836,10 @@ async fn read_output(
 				break;
 			};
 			match readiness.try_io(|inner| read_nonblocking(inner.get_ref(), &mut buf)) {
-				Ok(Ok(0)) => break,
+				Ok(Ok(0)) => {
+					spill.mark_eof();
+					break;
+				},
 				Ok(Ok(n)) => n,
 				Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
 				Ok(Err(_)) => break,
@@ -1831,13 +1863,17 @@ async fn read_output(
 				break;
 			};
 			match res {
-				Ok(0) => break, // EOF
+				Ok(0) => {
+					spill.mark_eof();
+					break;
+				}, // EOF
 				Ok(n) => n,
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
 				Err(_) => break,
 			}
 		};
 		if n > 0 {
+			spill.write(&buf[..n]);
 			let _ = activity.try_send(());
 			let text = decoder.push(&buf[..n]);
 			if !text.is_empty() {
@@ -1858,6 +1894,7 @@ async fn read_output_buffered(
 	cancel_token: CancellationToken,
 	activity: Sender<()>,
 	max_capture_bytes: usize,
+	raw_spill: Option<Arc<RawSpill>>,
 ) -> BufferedOutput {
 	const BUF: usize = 65536;
 	let mut buf = vec![0u8; BUF];
@@ -1868,6 +1905,7 @@ async fn read_output_buffered(
 	let mut captured_bytes = 0usize;
 	let mut exceeded = false;
 	let mut decoder = CaptureDecoder::new();
+	let mut spill = RawSpillReader::new(raw_spill);
 
 	#[cfg(unix)]
 	let Ok(reader) = register_nonblocking_pipe(reader) else {
@@ -1888,7 +1926,10 @@ async fn read_output_buffered(
 				break;
 			};
 			match readiness.try_io(|inner| read_nonblocking(inner.get_ref(), &mut buf)) {
-				Ok(Ok(0)) => break,
+				Ok(Ok(0)) => {
+					spill.mark_eof();
+					break;
+				},
 				Ok(Ok(n)) => n,
 				Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
 				Ok(Err(_)) => break,
@@ -1916,13 +1957,17 @@ async fn read_output_buffered(
 				break;
 			};
 			match res {
-				Ok(0) => break,
+				Ok(0) => {
+					spill.mark_eof();
+					break;
+				},
 				Ok(n) => n,
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
 				Err(_) => break,
 			}
 		};
 		if n > 0 {
+			spill.write(&buf[..n]);
 			let _ = activity.try_send(());
 			input_bytes = input_bytes.saturating_add(n);
 		}

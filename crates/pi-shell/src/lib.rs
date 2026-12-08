@@ -54,6 +54,7 @@ pub mod output_decode;
 mod paths;
 pub mod process;
 pub mod proctree;
+pub mod raw_spill;
 pub mod shell;
 pub mod taps;
 

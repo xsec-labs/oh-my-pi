@@ -41,6 +41,23 @@ import {
 	type ShellMinimizerSettings,
 } from "./settings";
 
+/** Where the command's raw output bytes go: a new file, created with mode 0600. */
+export interface BashRawSpillOptions {
+	path: string;
+	/** Bytes kept; output past this is dropped and the report says so. */
+	maxBytes: number;
+}
+
+/** What the raw output file holds once the run has ended. */
+export interface BashRawSpillReport {
+	path: string;
+	bytes: number;
+	sha256: string;
+	truncated: boolean;
+	complete: boolean;
+	error?: string | null;
+}
+
 export interface BashExecutorOptions {
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
@@ -112,6 +129,8 @@ export interface BashExecutorOptions {
 	/** Artifact path/id for full output storage */
 	artifactPath?: string;
 	artifactId?: string;
+	/** Keeps the raw output bytes in a file before any decoding or sanitizing. */
+	rawSpill?: BashRawSpillOptions;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -148,6 +167,8 @@ export interface BashResult extends OutputSummary {
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
 	minimized?: MinimizedMeta;
+	/** Where the raw output went; set when `rawSpill` was given and the run completed. */
+	rawSpill?: BashRawSpillReport;
 	workingDir?: string;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
 	images?: ImageContent[];
@@ -926,6 +947,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				filesystem: options?.filesystem,
 				streams: options?.streams,
 				trace: runTrace,
+				rawSpill: options?.rawSpill,
 			},
 			(err, chunk) => {
 				if (!err) {
@@ -1039,6 +1061,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			cancelled: false,
 			workingDir: winner.result.workingDir,
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
+			...(winner.result.rawSpill ? { rawSpill: winner.result.rawSpill } : {}),
 			...settleTrace(),
 			...(await dump()),
 		};

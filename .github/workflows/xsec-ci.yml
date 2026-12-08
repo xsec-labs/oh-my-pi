@@ -12,7 +12,9 @@ name: xsec CI
 # unless the prebuilt addon lacks the raw bash spill option that the everyday job's
 # tests need (scripts/xsec/check-raw-spill-addon.ts), or the run changes Rust
 # (crates/**, Cargo.*, .cargo/, rust-toolchain.toml). Then the everyday job builds the
-# host addon from its checkout. The bazel, install-method and release jobs do not run.
+# host addon from its checkout. The everyday job uploads the addon it installed or built,
+# and the test matrix loads that file, so a run builds the addon at most once. The bazel,
+# install-method and release jobs do not run.
 #
 # Self-hosted runners must never be attached to this repository: it is public,
 # and a pull request could run its code on them.
@@ -194,6 +196,16 @@ jobs:
                  ~/.cargo/git
                  target
               key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+         # The test matrix loads this addon rather than building its own. Uploaded only when the test
+         # job below runs. The step needs every earlier step to succeed, so a failed build uploads nothing.
+         - name: Upload the native addon for the test matrix
+           if: ${{ startsWith(github.head_ref, 'sync/') || (github.event_name == 'workflow_dispatch' && inputs.full_suite) }}
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: pi-natives-linux-x64
+              path: packages/natives/native/*.node
+              if-no-files-found: error
+              retention-days: 1
          - name: Fork coding-agent tests
            run: |
               if [ -d packages/coding-agent/test/xsec ]; then
@@ -232,7 +244,10 @@ jobs:
    test:
       name: "Test ${{ matrix.name }}"
       # Upstream's full pull-request suite: sync pull requests and manual runs with full_suite set.
-      if: startsWith(github.head_ref, 'sync/') || (github.event_name == 'workflow_dispatch' && inputs.full_suite)
+      # It loads the addon that the everyday job uploads, so it waits for that job. !cancelled()
+      # keeps it running when the everyday job's tests fail; a missing addon fails the download step.
+      needs: everyday
+      if: ${{ !cancelled() && (startsWith(github.head_ref, 'sync/') || (github.event_name == 'workflow_dispatch' && inputs.full_suite)) }}
       runs-on: ubuntu-22.04
       timeout-minutes: ${{ matrix.timeout }}
       strategy:
@@ -259,8 +274,14 @@ jobs:
            with:
               persist-credentials: false
          - uses: ./.github/actions/bun-install
-         - name: Install prebuilt native addons
-           run: bun scripts/xsec/fetch-natives.ts linux-x64
+         # The addon the everyday job installed or built, with the same raw-spill probe.
+         - name: Download the native addon from the everyday job
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: pi-natives-linux-x64
+              path: packages/natives/native
+         - name: Probe the native addon for raw spill
+           run: bun scripts/xsec/check-raw-spill-addon.ts
          - name: Install project-local TUI debug tool dependencies
            if: matrix.omp_tools
            run: bun install --cwd .omp/tools --frozen-lockfile

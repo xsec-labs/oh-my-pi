@@ -8,9 +8,10 @@ name: xsec CI
 # upstream test files listed in upstream-allowlist.txt ("everyday" mode). Sync
 # pull requests (head `sync/*`) and manual runs also run upstream's full
 # pull-request suite, judged by run-full-suite.ts against
-# upstream-known-failures.txt. The fork does not change Rust, so native addons
-# are upstream's prebuilt ones from npm, and the Rust, bazel, install-method and
-# release jobs do not run.
+# upstream-known-failures.txt. Native addons are upstream's prebuilt ones from npm,
+# except in a run that changes Rust (crates/**, Cargo.*, .cargo/, rust-toolchain.toml):
+# the everyday job then builds the host addon from its checkout, for the raw bash
+# spill tests. The bazel, install-method and release jobs do not run.
 #
 # Self-hosted runners must never be attached to this repository: it is public,
 # and a pull request could run its code on them.
@@ -86,7 +87,8 @@ jobs:
    everyday:
       name: Fork and related tests
       runs-on: ubuntu-22.04
-      timeout-minutes: 30
+      # A cold host-addon build (cargo profile ci, thin LTO) takes about half an hour on a hosted runner.
+      timeout-minutes: 60
       env:
          # The settings scripts/ci-test-ts.ts gives upstream's test processes.
          PI_TEST_RUNTIME: "1"
@@ -97,7 +99,68 @@ jobs:
            with:
               persist-credentials: false
          - uses: ./.github/actions/bun-install
+         # A run changes Rust when a file under crates/, a Cargo.* file, .cargo/ or
+         # rust-toolchain.toml differs from its base. Manual runs, and runs whose base
+         # commit cannot be fetched, build the addon too, so they never test stale Rust.
+         - name: Detect Rust changes
+           id: rust
+           env:
+              EVENT_NAME: ${{ github.event_name }}
+              BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+           run: |
+              changed=true
+              if [ "$EVENT_NAME" != "workflow_dispatch" ] && [ -n "$BASE_SHA" ] && [[ ! "$BASE_SHA" =~ ^0+$ ]]; then
+                 if git fetch --no-tags --depth=1 origin "$BASE_SHA" && changes="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"; then
+                    if ! grep -Eq '^(crates/|Cargo\.|\.cargo/|rust-toolchain\.toml$)' <<< "$changes"; then
+                       changed=false
+                    fi
+                 else
+                    echo "::notice::could not compare with $BASE_SHA, so the addon is built"
+                 fi
+              fi
+              echo "Rust changed: $changed"
+              echo "changed=$changed" >> "$GITHUB_OUTPUT"
+         - name: Free disk space for the Rust build
+           if: steps.rust.outputs.changed == 'true'
+           run: |
+              sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+              df -h /
+         - name: Restore cargo cache
+           if: steps.rust.outputs.changed == 'true'
+           id: cargo-cache
+           uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: |
+                 ~/.cargo/registry
+                 ~/.cargo/git
+                 target
+              key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+              restore-keys: |
+                 cargo-${{ runner.os }}-
+         - name: Build pi-natives from this checkout
+           if: steps.rust.outputs.changed == 'true'
+           env:
+              # The ci cargo profile of the root Cargo.toml: thin LTO, no incremental state, stripped.
+              OMP_NATIVE_CARGO_PROFILE: ci
+           run: |
+              if ! command -v ninja >/dev/null; then
+                 sudo apt-get update
+                 sudo apt-get install -y ninja-build
+              fi
+              cd packages/natives
+              bun run build:bindings
+         # Saved right after the build, so a later test failure keeps the compiled crates.
+         - name: Save cargo cache
+           if: ${{ !cancelled() && steps.rust.outputs.changed == 'true' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+           uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: |
+                 ~/.cargo/registry
+                 ~/.cargo/git
+                 target
+              key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
          - name: Install prebuilt native addons
+           if: steps.rust.outputs.changed != 'true'
            run: bun scripts/xsec/fetch-natives.ts linux-x64
          - name: Fork coding-agent tests
            run: |

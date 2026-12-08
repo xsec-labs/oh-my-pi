@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
 /**
  * Installs upstream's prebuilt native addons for the release this checkout is
- * based on, so the fork's CI never compiles Rust.
+ * based on, so a fork CI run that changes no Rust never compiles Rust. A run
+ * that changes Rust builds the addon from its checkout instead (see
+ * .github/workflows/xsec-ci.yml).
  *
  * Upstream publishes one npm package per platform
  * (`@oh-my-pi/pi-natives-<tag>`) with every release, stamped with the release

@@ -22,6 +22,7 @@ export const OWNED_PREFIXES: readonly string[] = [
 	"scripts/xsec/",
 	"packages/coding-agent/src/xsec/",
 	"packages/coding-agent/test/xsec/",
+	"crates/pi-shell/src/xsec/",
 	".github/workflows/xsec-",
 ];
 

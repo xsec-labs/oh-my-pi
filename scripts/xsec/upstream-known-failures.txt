@@ -39,6 +39,7 @@ packages/coding-agent/test/tools/browser-relay-detach.test.ts :: relay tabs Chro
 # 157.0.8103.78) failed with these names, and each one checked on ubuntu22/20261101.347 (Google
 # Chrome 156.0.8078.79) passed. The cause is not confirmed. These entries are expected to come off
 # when upstream or the runner's Chrome restores WebMCP.
+# 复查日期 2027-01-09. Tracking issue: https://github.com/xsec-labs/xSecDesktop/issues/1519
 packages/coding-agent/test/tools/browser-webmcp.test.ts :: browser WebMCP helpers > discovers, invokes, bounds trust, and reports native registrations
 packages/coding-agent/test/tools/browser-webmcp.test.ts :: browser WebMCP helpers > leaves the page's globals and modelContext alone, before and after a webmcp helper runs
 packages/coding-agent/test/tools/browser-webmcp.test.ts :: browser WebMCP helpers > lists and invokes a tool a cross-origin iframe registers in its own process

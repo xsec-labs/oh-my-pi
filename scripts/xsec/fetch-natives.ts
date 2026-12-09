@@ -1,13 +1,17 @@
 #!/usr/bin/env bun
 /**
  * Installs upstream's prebuilt native addons for the release this checkout is
- * based on, so the fork's CI never compiles Rust.
+ * based on. A fork CI run that changes no Rust then probes the addon for the
+ * raw bash spill option (check-raw-spill-addon.ts). A run that changes Rust, or
+ * a failing probe, builds the addon from its checkout instead (see
+ * .github/workflows/xsec-ci.yml).
  *
  * Upstream publishes one npm package per platform
  * (`@oh-my-pi/pi-natives-<tag>`) with every release, stamped with the release
  * version. A compiled binary only embeds an addon whose stamp equals the
  * package version, and the fork never edits versions, so the addon for
- * `v<package version>` is always the right one.
+ * `v<package version>` matches the checkout only while the fork changes no
+ * Rust. The fork's raw bash spill option is such a change; the probe checks it.
  *
  * Usage: bun scripts/xsec/fetch-natives.ts <tag>... [--dest <dir>]
  *   tags: linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64

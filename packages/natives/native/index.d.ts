@@ -3951,6 +3951,30 @@ export interface ShellOptions {
   filesystem?: ShellFilesystem
 }
 
+/** Where a run's raw output goes and how much of it is kept. */
+export interface ShellRawSpillOptions {
+  /** File to create; it must not exist yet. */
+  path: string
+  /** Bytes kept; output past this is dropped and the report says so. */
+  maxBytes: number
+}
+
+/** Where a run's raw output went and what the file holds. */
+export interface ShellRawSpillReport {
+  /** File the bytes were written to. */
+  path: string
+  /** Bytes written to the file. */
+  bytes: number
+  /** sha256 of the bytes written to the file, lowercase hex. */
+  sha256: string
+  /** Output past the cap was dropped. */
+  truncated: boolean
+  /** The output pipe reached end-of-file and nothing was dropped. */
+  complete: boolean
+  /** Why writing stopped early. */
+  error?: string
+}
+
 /** Options for running a shell command. */
 export interface ShellRunOptions {
   /** Command string to execute in the shell. */
@@ -3972,6 +3996,8 @@ export interface ShellRunOptions {
   streams?: PipeStreams
   /** Folds the run's engine events into a live model of the command. */
   trace?: RunTrace
+  /** Writes the run's raw output bytes to a file before any decoding. */
+  rawSpill?: ShellRawSpillOptions
 }
 
 /** Result of running a shell command. */
@@ -3991,6 +4017,11 @@ export interface ShellRunResult {
   minimized?: MinimizerResult
   /** Shell working directory after command completion. */
   workingDir?: string
+  /**
+   * The run's raw output file, when `ShellRunOptions::raw_spill` asked for
+   * one.
+   */
+  rawSpill?: ShellRawSpillReport
 }
 
 /** Native non-executing visualization transformations. */

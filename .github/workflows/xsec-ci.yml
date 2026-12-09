@@ -6,11 +6,15 @@ name: xsec CI
 # upstream's runners and publishing secrets. Every pull request to `xsec` runs
 # the fork's checks, the fork's own tests, upstream's CLI smoke entry and the
 # upstream test files listed in upstream-allowlist.txt ("everyday" mode). Sync
-# pull requests (head `sync/*`) and manual runs also run upstream's full
-# pull-request suite, judged by run-full-suite.ts against
-# upstream-known-failures.txt. The fork does not change Rust, so native addons
-# are upstream's prebuilt ones from npm, and the Rust, bazel, install-method and
-# release jobs do not run.
+# pull requests (head `sync/*`) and manual runs (unless `full_suite` is false)
+# also run upstream's full pull-request suite, judged by run-full-suite.ts against
+# upstream-known-failures.txt. Native addons are upstream's prebuilt ones from npm,
+# unless the prebuilt addon lacks the raw bash spill option that the everyday job's
+# tests need (scripts/xsec/check-raw-spill-addon.ts), or the run changes Rust
+# (crates/**, Cargo.*, .cargo/, rust-toolchain.toml). Then the everyday job builds the
+# host addon from its checkout. The everyday job uploads the addon it installed or built,
+# and the test matrix loads that file, so a run builds the addon at most once. The bazel,
+# install-method and release jobs do not run.
 #
 # Self-hosted runners must never be attached to this repository: it is public,
 # and a pull request could run its code on them.
@@ -24,6 +28,17 @@ on:
    push:
       branches: [xsec]
    workflow_dispatch:
+      inputs:
+         compare_with:
+            description: "Full commit SHA that the Rust-change check compares HEAD with. Empty builds the addon. Set it to the branch head to test the path for a run that changes no Rust."
+            required: false
+            default: ""
+            type: string
+         full_suite:
+            description: "Also run upstream's full pull-request suite (the test matrix)."
+            required: false
+            default: true
+            type: boolean
 
 concurrency:
    group: "xsec-ci-${{ github.ref }}"
@@ -86,7 +101,8 @@ jobs:
    everyday:
       name: Fork and related tests
       runs-on: ubuntu-22.04
-      timeout-minutes: 30
+      # A cold host-addon build (cargo profile ci, thin LTO) takes about half an hour on a hosted runner.
+      timeout-minutes: 60
       env:
          # The settings scripts/ci-test-ts.ts gives upstream's test processes.
          PI_TEST_RUNTIME: "1"
@@ -97,8 +113,101 @@ jobs:
            with:
               persist-credentials: false
          - uses: ./.github/actions/bun-install
+         # A run changes Rust when a file under crates/, a Cargo.* file, .cargo/ or
+         # rust-toolchain.toml differs from its base: the pull request's base, or the
+         # commit a manual run gives as compare_with. A run without a usable base, and a
+         # run whose base commit cannot be fetched, builds the addon too, so it never tests stale Rust.
+         - name: Detect Rust changes
+           id: rust
+           env:
+              BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.compare_with || github.event.before }}
+           run: |
+              changed=true
+              if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$BASE_SHA" =~ ^0+$ ]]; then
+                 if git fetch --no-tags --depth=1 origin "$BASE_SHA" && changes="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"; then
+                    if ! grep -Eq '^(crates/|Cargo\.|\.cargo/|rust-toolchain\.toml$)' <<< "$changes"; then
+                       changed=false
+                    fi
+                 else
+                    echo "::notice::could not compare with $BASE_SHA, so the addon is built"
+                 fi
+              else
+                 echo "::notice::no base commit to compare with, so the addon is built"
+              fi
+              echo "Rust changed: $changed"
+              echo "changed=$changed" >> "$GITHUB_OUTPUT"
+         # The prebuilt addon of fetch-natives.ts has no raw bash spill option, so the raw spill
+         # tests fail on it. The probe checks the installed addon; a failing probe makes this run
+         # build the addon from its checkout, as a run that changes Rust does.
          - name: Install prebuilt native addons
+           if: steps.rust.outputs.changed != 'true'
            run: bun scripts/xsec/fetch-natives.ts linux-x64
+         - name: Probe the prebuilt addon for raw spill
+           id: probe
+           if: steps.rust.outputs.changed != 'true'
+           run: |
+              if bun scripts/xsec/check-raw-spill-addon.ts; then
+                 echo "build=false" >> "$GITHUB_OUTPUT"
+              else
+                 echo "::notice::the prebuilt addon has no raw spill, so the addon is built from this checkout"
+                 echo "build=true" >> "$GITHUB_OUTPUT"
+              fi
+         - name: Free disk space for the Rust build
+           if: ${{ steps.rust.outputs.changed == 'true' || steps.probe.outputs.build == 'true' }}
+           run: |
+              sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+              df -h /
+         - name: Restore cargo cache
+           if: ${{ steps.rust.outputs.changed == 'true' || steps.probe.outputs.build == 'true' }}
+           id: cargo-cache
+           uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: |
+                 ~/.cargo/registry
+                 ~/.cargo/git
+                 target
+              key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+              restore-keys: |
+                 cargo-${{ runner.os }}-
+         - name: Build pi-natives from this checkout
+           if: ${{ steps.rust.outputs.changed == 'true' || steps.probe.outputs.build == 'true' }}
+           env:
+              # The ci cargo profile of the root Cargo.toml: thin LTO, no incremental state, stripped.
+              OMP_NATIVE_CARGO_PROFILE: ci
+           run: |
+              # The prebuilt addon in this directory would load instead of the build: remove it.
+              rm -f packages/natives/native/*.node
+              if ! command -v ninja >/dev/null; then
+                 sudo apt-get update
+                 sudo apt-get install -y ninja-build
+              fi
+              cd packages/natives
+              bun run build:bindings
+         - name: Check the built addon has raw spill
+           if: ${{ steps.rust.outputs.changed == 'true' || steps.probe.outputs.build == 'true' }}
+           run: bun scripts/xsec/check-raw-spill-addon.ts
+         # Saved right after the build, so a later test failure keeps the compiled crates.
+         - name: Save cargo cache
+           if: ${{ !cancelled() && (steps.rust.outputs.changed == 'true' || steps.probe.outputs.build == 'true') && steps.cargo-cache.outputs.cache-hit != 'true' }}
+           uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: |
+                 ~/.cargo/registry
+                 ~/.cargo/git
+                 target
+              key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+         # The test matrix loads this addon rather than building its own. Uploaded only when the test
+         # job below runs. The step needs every earlier step to succeed, so a failed build uploads nothing.
+         - name: Upload the native addon for the test matrix
+           if: ${{ startsWith(github.head_ref, 'sync/') || (github.event_name == 'workflow_dispatch' && inputs.full_suite) }}
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: pi-natives-linux-x64
+              path: packages/natives/native/*.node
+              if-no-files-found: error
+              # Without this, re-running the whole run fails here on the name the first attempt uploaded.
+              overwrite: true
+              retention-days: 1
          - name: Fork coding-agent tests
            run: |
               if [ -d packages/coding-agent/test/xsec ]; then
@@ -136,8 +245,11 @@ jobs:
 
    test:
       name: "Test ${{ matrix.name }}"
-      # Upstream's full pull-request suite: sync pull requests and manual runs.
-      if: startsWith(github.head_ref, 'sync/') || github.event_name == 'workflow_dispatch'
+      # Upstream's full pull-request suite: sync pull requests and manual runs with full_suite set.
+      # It loads the addon that the everyday job uploads, so it waits for that job. !cancelled()
+      # keeps it running when the everyday job's tests fail; a missing addon fails the download step.
+      needs: everyday
+      if: ${{ !cancelled() && (startsWith(github.head_ref, 'sync/') || (github.event_name == 'workflow_dispatch' && inputs.full_suite)) }}
       runs-on: ubuntu-22.04
       timeout-minutes: ${{ matrix.timeout }}
       strategy:
@@ -164,8 +276,14 @@ jobs:
            with:
               persist-credentials: false
          - uses: ./.github/actions/bun-install
-         - name: Install prebuilt native addons
-           run: bun scripts/xsec/fetch-natives.ts linux-x64
+         # The addon the everyday job installed or built, with the same raw-spill probe.
+         - name: Download the native addon from the everyday job
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: pi-natives-linux-x64
+              path: packages/natives/native
+         - name: Probe the native addon for raw spill
+           run: bun scripts/xsec/check-raw-spill-addon.ts
          - name: Install project-local TUI debug tool dependencies
            if: matrix.omp_tools
            run: bun install --cwd .omp/tools --frozen-lockfile

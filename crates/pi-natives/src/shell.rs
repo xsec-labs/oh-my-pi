@@ -23,6 +23,9 @@ use pi_shell::{
 	ShellRunOptions as CoreShellRunOptions, ShellRunResult as CoreShellRunResult,
 	bash::trace::viz::{self, model},
 	execute_shell as core_execute_shell, minimizer,
+	xsec::raw_spill::{
+		RawSpillOptions as CoreRawSpillOptions, RawSpillReport as CoreRawSpillReport,
+	},
 };
 
 use self::vfs::ShellFilesystem;
@@ -246,6 +249,45 @@ impl From<ShellOptions> for CoreShellOptions {
 	}
 }
 
+/// Where a run's raw output goes and how much of it is kept.
+#[napi(object)]
+pub struct ShellRawSpillOptions {
+	/// File to create; it must not exist yet.
+	pub path:      String,
+	/// Bytes kept; output past this is dropped and the report says so.
+	pub max_bytes: f64,
+}
+
+/// Where a run's raw output went and what the file holds.
+#[napi(object)]
+pub struct ShellRawSpillReport {
+	/// File the bytes were written to.
+	pub path:      String,
+	/// Bytes written to the file.
+	pub bytes:     f64,
+	/// sha256 of the bytes written to the file, lowercase hex.
+	pub sha256:    String,
+	/// Output past the cap was dropped.
+	pub truncated: bool,
+	/// The output pipe reached end-of-file and nothing was dropped.
+	pub complete:  bool,
+	/// Why writing stopped early.
+	pub error:     Option<String>,
+}
+
+impl From<CoreRawSpillReport> for ShellRawSpillReport {
+	fn from(value: CoreRawSpillReport) -> Self {
+		Self {
+			path:      value.path,
+			bytes:     value.bytes as f64,
+			sha256:    value.sha256,
+			truncated: value.truncated,
+			complete:  value.complete,
+			error:     value.error,
+		}
+	}
+}
+
 /// Options for running a shell command.
 #[napi(object, object_to_js = false)]
 pub struct ShellRunOptions<'env> {
@@ -266,6 +308,8 @@ pub struct ShellRunOptions<'env> {
 	pub streams:    Option<ClassInstance<'env, PipeStreams>>,
 	/// Folds the run's engine events into a live model of the command.
 	pub trace:      Option<ClassInstance<'env, RunTrace>>,
+	/// Writes the run's raw output bytes to a file before any decoding.
+	pub raw_spill:  Option<ShellRawSpillOptions>,
 }
 
 /// Actual command state, source units and bounded history for one shell run,
@@ -481,6 +525,9 @@ pub struct ShellRunResult {
 	pub minimized:   Option<MinimizerResult>,
 	/// Shell working directory after command completion.
 	pub working_dir: Option<String>,
+	/// The run's raw output file, when `ShellRunOptions::raw_spill` asked for
+	/// one.
+	pub raw_spill:   Option<ShellRawSpillReport>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -491,6 +538,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			timed_out:   value.timed_out,
 			minimized:   value.minimized.map(Into::into),
 			working_dir: value.working_dir,
+			raw_spill:   value.raw_spill.map(Into::into),
 		}
 	}
 }
@@ -544,6 +592,10 @@ impl Shell {
 			filesystem: options.filesystem.map(ShellFilesystem::into_fs),
 			pipe_taps:  options.streams.map(|streams| Arc::clone(&streams.taps)),
 			trace:      options.trace.map(|trace| Arc::clone(&trace.inner)),
+			raw_spill:  options.raw_spill.map(|spill| CoreRawSpillOptions {
+				path:      spill.path.into(),
+				max_bytes: spill.max_bytes as u64,
+			}),
 		};
 		task::future(env, "shell.run", async move {
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
@@ -924,6 +976,7 @@ mod tests {
 			timed_out:   false,
 			minimized:   None,
 			working_dir: None,
+			raw_spill:   None,
 		});
 
 		time::timeout(
@@ -960,6 +1013,7 @@ mod tests {
 			timed_out:   true,
 			minimized:   None,
 			working_dir: None,
+			raw_spill:   None,
 		});
 		let started = time::Instant::now();
 		time::timeout(
@@ -1070,6 +1124,7 @@ mod tests {
 						filesystem: None,
 						pipe_taps:  None,
 						trace:      None,
+						raw_spill:  None,
 					},
 					Some(tx),
 					CancelToken::default(),
@@ -1120,6 +1175,7 @@ mod tests {
 						filesystem: None,
 						pipe_taps:  None,
 						trace:      None,
+						raw_spill:  None,
 					},
 					None,
 					cancel,
@@ -1161,6 +1217,7 @@ mod tests {
 						filesystem: None,
 						pipe_taps:  None,
 						trace:      None,
+						raw_spill:  None,
 					},
 					Some(tx),
 					cancel,

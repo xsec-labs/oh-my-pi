@@ -732,6 +732,10 @@ exit 64
 		if (!zshPath) {
 			return;
 		}
+		// The PTY path runs zsh interactively. With no .zshrc in ZDOTDIR, zsh starts
+		// zsh-newuser-install, which reads the answer key before the command does.
+		// An empty .zshrc skips that wizard; the user's own config is never read.
+		fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
 		cfgShellPath.set(Settings.instance, zshPath);
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 			shell: zshPath,

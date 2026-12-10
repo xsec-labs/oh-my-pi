@@ -113,6 +113,13 @@ jobs:
            with:
               persist-credentials: false
          - uses: ./.github/actions/bun-install
+         # The zsh tests return early without a zsh on the runner, so install one for them to run.
+         - name: Install zsh for the user-shell tests
+           run: |
+              if ! command -v zsh >/dev/null; then
+                 sudo apt-get update
+                 sudo apt-get install -y zsh
+              fi
          # A run changes Rust when a file under crates/, a Cargo.* file, .cargo/ or
          # rust-toolchain.toml differs from its base: the pull request's base, or the
          # commit a manual run gives as compare_with. A run without a usable base, and a
@@ -276,6 +283,13 @@ jobs:
            with:
               persist-credentials: false
          - uses: ./.github/actions/bun-install
+         # The zsh tests return early without a zsh on the runner, so install one for them to run.
+         - name: Install zsh for the user-shell tests
+           run: |
+              if ! command -v zsh >/dev/null; then
+                 sudo apt-get update
+                 sudo apt-get install -y zsh
+              fi
          # The addon the everyday job installed or built, with the same raw-spill probe.
          - name: Download the native addon from the everyday job
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

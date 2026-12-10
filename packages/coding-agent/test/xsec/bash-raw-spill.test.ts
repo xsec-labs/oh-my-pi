@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { type BashRawSpillReport, type BashResult, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -245,4 +246,75 @@ describe("bash raw spill", () => {
 		expect(reports).toHaveLength(0);
 		expect(result.output).toContain("output");
 	});
+});
+
+// The user shell spills only on its PTY path (plan §8, phase 1). The PTY path
+// needs a bash, zsh or fish user shell, so these tests pin /bin/bash.
+describe("bash raw spill on the user shell PTY", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-raw-spill-pty-"));
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, cwd: tempDir });
+		// An empty .zshrc keeps an interactive zsh from starting zsh-newuser-install, which waits for a key.
+		fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+		cfgShellPath.set(Settings.instance, "/usr/bin/zsh");
+		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: "/usr/bin/zsh",
+			args: ["-l", "-c"],
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir, ZDOTDIR: tempDir, SHELL_SESSIONS_DISABLE: "1" },
+			prefix: undefined,
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		resetSettingsForTest();
+		if (fs.existsSync(tempDir)) {
+			removeSyncWithRetries(tempDir);
+		}
+	});
+
+	it("writes the PTY stream of a user shell run to its raw file and reports the sha256", async () => {
+		if (process.platform === "win32" || Bun.env.PI_NO_PTY === "1") return;
+		const spillPath = path.join(tempDir, "pty.raw");
+		const reports: BashRawSpillReport[] = [];
+		const result = await executeBash("printf 'pty-first\\n'; printf 'pty-second\\n'", {
+			cwd: tempDir,
+			timeout: 15_000,
+			useUserShell: true,
+			rawSpill: { path: spillPath, maxBytes: RAW_CAP },
+			onRawSpill: report => reports.push(report),
+			pty: { cols: 80, rows: 24, onStdin: () => {}, onChunk: () => {} },
+		});
+		expect(result.exitCode).toBe(0);
+		expect(reports).toHaveLength(1);
+		const [report] = reports;
+		if (!report) return;
+		const onDisk = fs.readFileSync(spillPath);
+		expect(onDisk.toString("utf8")).toContain("pty-first");
+		expect(onDisk.toString("utf8")).toContain("pty-second");
+		expect(report.path).toBe(spillPath);
+		expect(report.bytes).toBe(onDisk.length);
+		expect(report.sha256).toBe(sha256(onDisk));
+		expect(report.complete).toBe(true);
+		expect(report.truncated).toBe(false);
+	}, 30_000);
+
+	it("does not spill a user shell run that takes the native path, so the gate in the executor holds", async () => {
+		if (process.platform === "win32") return;
+		const spillPath = path.join(tempDir, "native.raw");
+		const reports: BashRawSpillReport[] = [];
+		const result = await executeBash("printf 'native-only\\n'", {
+			cwd: tempDir,
+			timeout: 15_000,
+			useUserShell: true,
+			rawSpill: { path: spillPath, maxBytes: RAW_CAP },
+			onRawSpill: report => reports.push(report),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(reports).toHaveLength(0);
+		expect(fs.existsSync(spillPath)).toBe(false);
+	}, 30_000);
 });

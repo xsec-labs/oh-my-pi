@@ -248,20 +248,23 @@ describe("bash raw spill", () => {
 	});
 });
 
-// The user shell spills only on its PTY path (plan §8, phase 1). The PTY path
-// needs a bash, zsh or fish user shell, so these tests pin /bin/bash.
+// The user shell spills only on its PTY path (plan §8, phase 1). That path takes a zsh
+// or fish user shell (bash-executor.ts usePty; bash takes the snapshot path), so these
+// tests pin zsh. Windows keeps a placeholder path: the tests below return early there.
+const zshPath = process.platform === "win32" ? "/usr/bin/zsh" : Bun.which("zsh");
 describe("bash raw spill on the user shell PTY", () => {
 	let tempDir: string;
 
 	beforeEach(async () => {
+		if (!zshPath) throw new Error("the user-shell PTY tests need zsh on PATH; CI installs it on the test jobs");
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-raw-spill-pty-"));
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: tempDir });
 		// An empty .zshrc keeps an interactive zsh from starting zsh-newuser-install, which waits for a key.
 		fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
-		cfgShellPath.set(Settings.instance, "/usr/bin/zsh");
+		cfgShellPath.set(Settings.instance, zshPath);
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
-			shell: "/usr/bin/zsh",
+			shell: zshPath,
 			args: ["-l", "-c"],
 			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir, ZDOTDIR: tempDir, SHELL_SESSIONS_DISABLE: "1" },
 			prefix: undefined,

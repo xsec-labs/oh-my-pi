@@ -1,0 +1,245 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { BashRawSpillReport } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import {
+	isRawSpillMember,
+	noteRawSpillWritten,
+	planRawSpill,
+	RawSpillWriter,
+	rawSpillDetails,
+} from "@oh-my-pi/pi-coding-agent/xsec/raw-spill";
+import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+
+function sha256(bytes: Uint8Array): string {
+	return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+describe("raw spill plan", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-unit-"));
+	});
+
+	afterEach(() => {
+		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	// The artifact of a run is `<session>/bash-<id>.txt`; its raw files go to `<session>/raw/`.
+	function artifactIn(session: string, id: string) {
+		return { path: path.join(session, `bash-${id}.txt`), id };
+	}
+
+	function writeRawFile(rawDir: string, name: string, bytes: number): void {
+		fs.mkdirSync(rawDir, { recursive: true });
+		fs.writeFileSync(path.join(rawDir, name), Buffer.alloc(bytes, 0x61));
+	}
+
+	it("does nothing when rawSpill.enabled is false, and creates no raw directory", async () => {
+		const settings = Settings.isolated({ "rawSpill.enabled": false });
+		const session = path.join(tempDir, "session");
+
+		const plan = await planRawSpill(settings, artifactIn(session, "1"));
+
+		expect(plan.kind).toBe("off");
+		expect(fs.existsSync(path.join(session, "raw"))).toBe(false);
+	});
+
+	it("does nothing for a run without an artifact", async () => {
+		const plan = await planRawSpill(Settings.isolated({}), {});
+
+		expect(plan.kind).toBe("off");
+	});
+
+	it("refuses an artifact id that is not a sequence number, before building any path from it", async () => {
+		const session = path.join(tempDir, "session");
+		const plan = await planRawSpill(Settings.isolated({}), artifactIn(session, "../escape"));
+
+		expect(plan.kind).toBe("error");
+		expect(fs.existsSync(path.join(session, "raw"))).toBe(false);
+	});
+
+	it("caps one file at rawSpill.fileMaxBytes", async () => {
+		const session = path.join(tempDir, "session");
+		const plan = await planRawSpill(Settings.isolated({ "rawSpill.fileMaxBytes": 50 }), artifactIn(session, "3"));
+
+		expect(plan).toEqual({
+			kind: "spill",
+			options: { path: path.join(session, "raw", "3.bin"), maxBytes: 50 },
+			root: "",
+		});
+	});
+
+	it("gives the next file only what is left of the session budget", async () => {
+		const session = path.join(tempDir, "session");
+		writeRawFile(path.join(session, "raw"), "1.bin", 900);
+
+		const plan = await planRawSpill(
+			Settings.isolated({ "rawSpill.sessionMaxBytes": 1000 }),
+			artifactIn(session, "2"),
+		);
+
+		expect(plan.kind).toBe("spill");
+		if (plan.kind === "spill") expect(plan.options.maxBytes).toBe(100);
+	});
+
+	it("reports quota, and writes no file, once the session budget is used up", async () => {
+		const session = path.join(tempDir, "session");
+		writeRawFile(path.join(session, "raw"), "1.bin", 900);
+
+		const plan = await planRawSpill(Settings.isolated({ "rawSpill.sessionMaxBytes": 900 }), artifactIn(session, "2"));
+
+		expect(plan.kind).toBe("quota");
+		expect(rawSpillDetails(plan, undefined)).toEqual({ skipped: "quota" });
+		expect(fs.existsSync(path.join(session, "raw", "2.bin"))).toBe(false);
+	});
+
+	it("counts the raw files of every session under totalRoot against rawSpill.totalMaxBytes", async () => {
+		const root = path.join(tempDir, "root");
+		writeRawFile(path.join(root, "projectA", "sessionA", "raw"), "1.bin", 800);
+		const session = path.join(root, "projectB", "sessionB");
+
+		const plan = await planRawSpill(
+			Settings.isolated({ "rawSpill.totalMaxBytes": 1000, "rawSpill.totalRoot": root }),
+			artifactIn(session, "1"),
+		);
+
+		expect(plan.kind).toBe("spill");
+		if (plan.kind === "spill") expect(plan.options.maxBytes).toBe(200);
+	});
+
+	it("adds a finished spill to the cached total at once, so the next run sees it without a rescan", async () => {
+		const root = path.join(tempDir, "root");
+		const settings = Settings.isolated({ "rawSpill.totalMaxBytes": 1000, "rawSpill.totalRoot": root });
+		const first = await planRawSpill(settings, artifactIn(path.join(root, "s1"), "1"));
+		if (first.kind !== "spill") throw new Error(`expected a spill plan, got ${first.kind}`);
+
+		noteRawSpillWritten(first, {
+			path: first.options.path,
+			bytes: 600,
+			sha256: "",
+			truncated: false,
+			complete: true,
+			error: null,
+		});
+		const second = await planRawSpill(settings, artifactIn(path.join(root, "s2"), "1"));
+
+		expect(second.kind).toBe("spill");
+		if (second.kind === "spill") expect(second.options.maxBytes).toBe(400);
+	});
+
+	it("reports an error, not a quota, when the raw directory cannot be created", async () => {
+		const session = path.join(tempDir, "session");
+		fs.mkdirSync(session, { recursive: true });
+		fs.writeFileSync(path.join(session, "raw"), "not a directory");
+
+		const plan = await planRawSpill(Settings.isolated({}), artifactIn(session, "1"));
+
+		expect(plan.kind).toBe("error");
+		expect(rawSpillDetails(plan, undefined)?.skipped).toBe("error");
+	});
+});
+
+describe("RawSpillWriter", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-writer-"));
+	});
+
+	afterEach(() => {
+		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	it("keeps the bytes up to the cap, and the sha256 in the report is of exactly those bytes", () => {
+		const file = path.join(tempDir, "1.bin");
+		const writer = new RawSpillWriter({ path: file, maxBytes: 3 });
+
+		// "éé" is four bytes in UTF-8; the cap cuts the second character in half.
+		writer.write("éé");
+		writer.write("tail that is dropped");
+		const report = writer.close();
+
+		const kept = fs.readFileSync(file);
+		expect(kept).toEqual(Buffer.from("éé").subarray(0, 3));
+		expect(report).toMatchObject({ path: file, bytes: 3, truncated: true, complete: false, error: null });
+		expect(report.sha256).toBe(sha256(kept));
+	});
+
+	it("reports complete, untruncated output with the sha256 of the whole stream", () => {
+		const file = path.join(tempDir, "2.bin");
+		const writer = new RawSpillWriter({ path: file, maxBytes: 100 });
+
+		writer.write("abc");
+		writer.write("def");
+		const report = writer.close();
+
+		expect(report).toMatchObject({ bytes: 6, truncated: false, complete: true, error: null });
+		expect(report.sha256).toBe(sha256(Buffer.from("abcdef")));
+		if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+	});
+
+	it("never overwrites an existing file, and reports the failure instead of throwing", () => {
+		const file = path.join(tempDir, "3.bin");
+		fs.writeFileSync(file, "keep me");
+		const writer = new RawSpillWriter({ path: file, maxBytes: 100 });
+
+		writer.write("new bytes");
+		const report: BashRawSpillReport = writer.close();
+
+		expect(fs.readFileSync(file, "utf8")).toBe("keep me");
+		expect(report).toMatchObject({ bytes: 0, complete: false });
+		expect(report.error).toEqual(expect.any(String));
+	});
+});
+
+describe("raw spill details", () => {
+	it("maps an off plan to no details and a spill without a report to no details", () => {
+		expect(rawSpillDetails({ kind: "off" }, undefined)).toBeUndefined();
+		expect(
+			rawSpillDetails({ kind: "spill", options: { path: "/x/raw/1.bin", maxBytes: 10 }, root: "" }, undefined),
+		).toBeUndefined();
+	});
+
+	it("maps a finished spill to the fields Desktop registers", () => {
+		const report: BashRawSpillReport = {
+			path: "/x/raw/1.bin",
+			bytes: 4,
+			sha256: "ab",
+			truncated: true,
+			complete: false,
+			error: null,
+		};
+
+		expect(
+			rawSpillDetails({ kind: "spill", options: { path: "/x/raw/1.bin", maxBytes: 4 }, root: "" }, report),
+		).toEqual({
+			path: "/x/raw/1.bin",
+			bytes: 4,
+			sha256: "ab",
+			complete: false,
+			truncated: true,
+		});
+	});
+
+	it("keeps the writer's error text when a spill fails", () => {
+		const details = rawSpillDetails(
+			{ kind: "spill", options: { path: "/x/raw/1.bin", maxBytes: 4 }, root: "" },
+			{ path: "/x/raw/1.bin", bytes: 0, sha256: "", truncated: false, complete: false, error: "EACCES" },
+		);
+
+		expect(details).toMatchObject({ complete: false, error: "EACCES" });
+	});
+
+	it("recognises only files inside a raw directory as raw members", () => {
+		expect(isRawSpillMember("raw/1.bin")).toBe(true);
+		expect(isRawSpillMember("session-1/raw/12.bin")).toBe(true);
+		expect(isRawSpillMember("session-1/bash-1.txt")).toBe(false);
+		expect(isRawSpillMember("session-1/rawx/1.bin")).toBe(false);
+		expect(isRawSpillMember("raw.bin")).toBe(false);
+	});
+});

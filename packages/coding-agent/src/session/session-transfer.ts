@@ -43,6 +43,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { findSessionFiles } from "./session-listing";
 import { loadEntriesFromFile, parseSessionContent, readSessionHeaderId } from "./session-loader";
 import { type RestoreSecretsReport, restoreJournalSecrets } from "../xsec/session-restore-secrets";
+import { isRawSpillMember } from "../xsec/raw-spill";
 import { SessionManager } from "./session-manager";
 import { FileSessionStorage } from "./session-storage";
 
@@ -338,6 +339,8 @@ export async function packSession(
 		const artifactsDir = realSource.slice(0, -".jsonl".length);
 		if (realSource.endsWith(".jsonl")) {
 			for (const relative of await listFilesRecursive(artifactsDir)) {
+				// Raw bash output is unredacted (plan §5.5): it never leaves the machine in an export.
+				if (isRawSpillMember(relative)) continue;
 				const bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
 				let packed: ArchiveMemberContent = bytes;
 				if (relative.endsWith(".jsonl")) {

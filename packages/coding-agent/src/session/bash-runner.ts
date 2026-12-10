@@ -12,6 +12,7 @@ import {
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
+import { noteRawSpillWritten, planRawSpill } from "../xsec/raw-spill";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -129,7 +130,14 @@ export class BashRunner {
 			this.#abortControllers.add(abortController);
 			let result: BashResult;
 			try {
+				// Only the user-shell PTY path keeps raw bytes in phase 1 (owner decision, plan §8).
+				const rawSpill = await planRawSpill(
+					this.#host.settings,
+					options?.pty === undefined ? {} : await this.#host.sessionManager.allocateArtifactPath("bash"),
+				);
 				result = await executeBashCommand(command, {
+					rawSpill: rawSpill.kind === "spill" ? rawSpill.options : undefined,
+					onRawSpill: report => noteRawSpillWritten(rawSpill, report),
 					onChunk,
 					signal: abortController.signal,
 					sessionKey: target.sessionId,

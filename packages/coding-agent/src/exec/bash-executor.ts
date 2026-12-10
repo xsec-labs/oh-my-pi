@@ -30,6 +30,7 @@ import {
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
+import { RawSpillWriter } from "../xsec/raw-spill";
 import { loadDirenvEnv } from "./direnv";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 
@@ -669,9 +670,13 @@ async function executeUserShellPty(run: {
 	sink: OutputSink;
 	graphics: TerminalGraphicsDecoder;
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
+	rawSpill?: BashRawSpillOptions;
+	onRawSpill?: (report: BashRawSpillReport) => void;
 }): Promise<BashResult> {
 	const session = new PtySession();
-	const result = await session.startArgv(
+	// The spill takes the decoded PTY stream, before graphics extraction and sanitizing.
+	const spill = run.rawSpill ? new RawSpillWriter(run.rawSpill) : undefined;
+	const started = session.startArgv(
 		{
 			application: run.shell,
 			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
@@ -685,6 +690,7 @@ async function executeUserShellPty(run: {
 		(err, chunk) => {
 			if (err || !chunk) return;
 			run.pty.onChunk(chunk);
+			spill?.write(chunk);
 			// Preserve raw bytes for the terminal display, but extract graphics
 			// before the transcript sink sanitizes or truncates the clean text.
 			const clean = run.graphics.push(chunk);
@@ -701,6 +707,10 @@ async function executeUserShellPty(run: {
 			});
 		},
 	);
+	const result = await started.finally(() => {
+		const report = spill?.close();
+		if (report) run.onRawSpill?.(report);
+	});
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,
@@ -847,6 +857,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				sink,
 				graphics,
 				dump,
+				rawSpill: options?.rawSpill,
+				onRawSpill: options?.onRawSpill,
 			});
 		} finally {
 			await sink.dispose();
@@ -951,7 +963,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				filesystem: options?.filesystem,
 				streams: options?.streams,
 				trace: runTrace,
-				rawSpill: options?.rawSpill,
+				// The user shell spills only on its PTY path (plan §8, phase 1); its native fallback does not.
+				rawSpill: options?.useUserShell === true ? undefined : options?.rawSpill,
 			},
 			(err, chunk) => {
 				if (!err) {

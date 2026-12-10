@@ -120,6 +120,20 @@ jobs:
                  sudo apt-get update
                  sudo apt-get install -y zsh
               fi
+              # /etc/zsh/zshrc runs compinit, which aborts or waits for a key when a zsh fpath
+              # directory is insecure (group- or world-writable, or not owned by root). Repair
+              # those directories and fail here if any is still insecure.
+              insecure=$(zsh -fc 'autoload -Uz compaudit; compaudit' || true)
+              echo "insecure zsh fpath directories: ${insecure:-none}"
+              if [ -n "$insecure" ]; then
+                 printf '%s\n' "$insecure" | xargs -r sudo chown root:root
+                 printf '%s\n' "$insecure" | xargs -r sudo chmod go-w
+              fi
+              left=$(zsh -fc 'autoload -Uz compaudit; compaudit' || true)
+              if [ -n "$left" ]; then
+                 echo "zsh fpath directories still insecure: $left"
+                 exit 1
+              fi
          # A run changes Rust when a file under crates/, a Cargo.* file, .cargo/ or
          # rust-toolchain.toml differs from its base: the pull request's base, or the
          # commit a manual run gives as compare_with. A run without a usable base, and a
@@ -289,6 +303,20 @@ jobs:
               if ! command -v zsh >/dev/null; then
                  sudo apt-get update
                  sudo apt-get install -y zsh
+              fi
+              # /etc/zsh/zshrc runs compinit, which aborts or waits for a key when a zsh fpath
+              # directory is insecure (group- or world-writable, or not owned by root). Repair
+              # those directories and fail here if any is still insecure.
+              insecure=$(zsh -fc 'autoload -Uz compaudit; compaudit' || true)
+              echo "insecure zsh fpath directories: ${insecure:-none}"
+              if [ -n "$insecure" ]; then
+                 printf '%s\n' "$insecure" | xargs -r sudo chown root:root
+                 printf '%s\n' "$insecure" | xargs -r sudo chmod go-w
+              fi
+              left=$(zsh -fc 'autoload -Uz compaudit; compaudit' || true)
+              if [ -n "$left" ]; then
+                 echo "zsh fpath directories still insecure: $left"
+                 exit 1
               fi
          # The addon the everyday job installed or built, with the same raw-spill probe.
          - name: Download the native addon from the everyday job

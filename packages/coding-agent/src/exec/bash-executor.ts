@@ -30,7 +30,8 @@ import {
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
-import { RawSpillWriter } from "../xsec/raw-spill";
+import type { BashRawSpillOptions, BashRawSpillReport } from "../xsec/raw-spill";
+import { RawSpillWriter, reportRawSpillWhenSettled, settleSpilledRun, waitForRawSpillSettle } from "../xsec/raw-spill";
 import { loadDirenvEnv } from "./direnv";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 
@@ -41,23 +42,6 @@ import {
 	cfgShellPath,
 	type ShellMinimizerSettings,
 } from "./settings";
-
-/** Where the command's raw output bytes go: a new file, created with mode 0600. */
-export interface BashRawSpillOptions {
-	path: string;
-	/** Bytes kept; output past this is dropped and the report says so. */
-	maxBytes: number;
-}
-
-/** What the raw output file holds once the run has ended. */
-export interface BashRawSpillReport {
-	path: string;
-	bytes: number;
-	sha256: string;
-	truncated: boolean;
-	complete: boolean;
-	error?: string | null;
-}
 
 export interface BashExecutorOptions {
 	cwd?: string;
@@ -707,17 +691,7 @@ async function executeUserShellPty(run: {
 			});
 		},
 	);
-	// A run that timed out, was cancelled, or failed to start did not reach its natural end,
-	// so its raw file is not complete; the native spill marks the same runs incomplete.
-	const finishSpill = (stopped: boolean): void => {
-		const report = spill?.close({ stopped });
-		if (report) run.onRawSpill?.(report);
-	};
-	const result = await started.catch((error: unknown) => {
-		finishSpill(true);
-		throw error;
-	});
-	finishSpill(result.timedOut || result.cancelled);
+	const result = await settleSpilledRun(spill, run.onRawSpill, started);
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,
@@ -960,6 +934,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
+		const nativeSpill = options?.useUserShell === true ? undefined : options?.rawSpill;
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
@@ -970,8 +945,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				filesystem: options?.filesystem,
 				streams: options?.streams,
 				trace: runTrace,
-				// The user shell spills only on its PTY path (plan §8, phase 1); its native fallback does not.
-				rawSpill: options?.useUserShell === true ? undefined : options?.rawSpill,
+				rawSpill: nativeSpill,
 			},
 			(err, chunk) => {
 				if (!err) {
@@ -979,13 +953,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				}
 			},
 		);
-		// The native run can settle after a timeout or abort has already returned; the raw file is reported then.
-		void runPromise.then(
-			result => {
-				if (result.rawSpill) options?.onRawSpill?.(result.rawSpill);
-			},
-			() => undefined,
-		);
+		reportRawSpillWhenSettled(runPromise, options?.onRawSpill);
 		options?.onStart?.(() => executionShell.pids());
 
 		const winner = await Promise.race<
@@ -1007,6 +975,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			if (winner.kind === "abort") {
 				trackAbortedShell(options?.sessionKey, runPromise, cleanupPromise);
 			}
+			await waitForRawSpillSettle(runPromise, nativeSpill);
 			let notice = "Command cancelled";
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
 				const seconds = Math.round(deadlineTimeoutMs / 1000);

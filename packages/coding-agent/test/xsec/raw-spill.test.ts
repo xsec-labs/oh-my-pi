@@ -4,8 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BashRawSpillReport } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import {
+	type BashRawSpillReport,
 	isRawSpillMember,
 	noteRawSpillWritten,
 	planRawSpill,
@@ -132,6 +132,36 @@ describe("raw spill plan", () => {
 
 		expect(second.kind).toBe("spill");
 		if (second.kind === "spill") expect(second.options.maxBytes).toBe(400);
+	});
+
+	it("replaces a spill's earlier size in the cached total with its final size, instead of adding both", async () => {
+		const root = path.join(tempDir, "root");
+		const settings = Settings.isolated({
+			"rawSpill.totalMaxBytes": 300,
+			"rawSpill.fileMaxBytes": 1000,
+			"rawSpill.sessionMaxBytes": 1000,
+			"rawSpill.totalRoot": root,
+		});
+		const sessionA = path.join(root, "sessA");
+		writeRawFile(path.join(sessionA, "raw"), "0.bin", 100);
+		const planA = await planRawSpill(settings, artifactIn(sessionA, "0"));
+		if (planA.kind !== "spill") throw new Error(`expected a spill plan, got ${planA.kind}`);
+
+		// The run kept writing the file, from 100 to 150 bytes; its report carries the final size.
+		writeRawFile(path.join(sessionA, "raw"), "0.bin", 150);
+		noteRawSpillWritten(planA, {
+			path: planA.options.path,
+			bytes: 150,
+			sha256: "",
+			truncated: false,
+			complete: true,
+			error: null,
+		});
+		releaseRawSpill(planA);
+		const planC = await planRawSpill(settings, artifactIn(path.join(root, "sessC"), "1"));
+
+		expect(planC.kind).toBe("spill");
+		if (planC.kind === "spill") expect(planC.options.maxBytes).toBe(150);
 	});
 
 	it("holds the budget of a spill that is still running, so plans made in parallel cannot both take it", async () => {

@@ -6,7 +6,8 @@ import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
-import { type BashRawSpillReport, type BashResult, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { type BashResult, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import type { BashRawSpillReport } from "@oh-my-pi/pi-coding-agent/xsec/raw-spill";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
@@ -195,6 +196,22 @@ describe("bash raw spill", () => {
 			expect(fs.statSync(parent).mode & 0o777).toBe(0o700);
 		}
 	});
+
+	it("hands the raw report of a timed-out native run over before executeBash resolves", async () => {
+		const spillPath = path.join(tempDir, "late.raw");
+		const received: { report?: BashRawSpillReport } = {};
+		const result = await executeBash("printf 'before'; sleep 30", {
+			cwd: tempDir,
+			timeout: 1_000,
+			rawSpill: { path: spillPath, maxBytes: RAW_CAP },
+			onRawSpill: report => {
+				received.report = report;
+			},
+		});
+		expect(result.timedOut).toBe(true);
+		expect(received.report?.complete).toBe(false);
+		expect(received.report?.bytes).toBe(fs.statSync(spillPath).size);
+	}, 60_000);
 
 	it("reports the raw file of a run that timed out, even after executeBash returned", async () => {
 		const spillPath = path.join(tempDir, "timeout.raw");

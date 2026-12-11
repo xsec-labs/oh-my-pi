@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
-import { RAW_DIR_NAME } from "../xsec/raw-spill";
+import { highestRawSpillId } from "../xsec/raw-spill";
 
 /**
  * Sanitize a tool name for safe use as the middle segment of the artifact
@@ -156,20 +156,10 @@ export class ArtifactManager implements ArtifactManagerApi {
 				// A missing source artifacts dir reserves nothing.
 			}
 		}
-		// Raw spill files (raw/{id}.bin) draw their ids from the same sequence, so a
-		// resumed session must skip ids whose raw file survives without its log.
-		const rawFiles = await fs.readdir(path.join(this.#dir, RAW_DIR_NAME)).catch(() => []);
-		let maxId = -1;
+		let maxId = await highestRawSpillId(this.#dir);
 		for (const file of files) {
 			// Files are named: {id}.{toolType}.log
 			const match = file.match(/^(\d+)\..*\.log$/);
-			if (match) {
-				const id = parseInt(match[1], 10);
-				if (id > maxId) maxId = id;
-			}
-		}
-		for (const file of rawFiles) {
-			const match = file.match(/^(\d{1,12})\.bin$/u);
 			if (match) {
 				const id = parseInt(match[1], 10);
 				if (id > maxId) maxId = id;

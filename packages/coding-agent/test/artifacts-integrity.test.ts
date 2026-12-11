@@ -29,17 +29,6 @@ describe("ArtifactManager write integrity", () => {
 		);
 	});
 
-	it("continues the id sequence past raw spill files whose artifact logs are gone", async () => {
-		const dir = freshDir();
-		fs.mkdirSync(path.join(dir, "raw"), { recursive: true });
-		fs.writeFileSync(path.join(dir, "raw", "0.bin"), "zero");
-		fs.writeFileSync(path.join(dir, "raw", "1.bin"), "one");
-
-		const { id } = await new ArtifactManager(dir).allocatePath("bash");
-
-		expect(id).toBe("2");
-	});
-
 	it("preserves the write failure when staging cleanup also fails", async () => {
 		const dir = freshDir();
 		await fs.promises.mkdir(dir, { recursive: true });

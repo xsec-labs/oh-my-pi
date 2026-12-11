@@ -20,7 +20,7 @@ import { PipeStreams, shellBuiltins } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { isPosixShell } from "@oh-my-pi/pi-utils/procmgr";
 import { raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
-import { applyDirenvPreflight, type BashRawSpillReport, type BashResult, executeBash } from "../exec/bash-executor";
+import { applyDirenvPreflight, type BashResult, executeBash } from "../exec/bash-executor";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem, UrlFsError } from "../internal-urls/url-filesystem";
@@ -34,14 +34,7 @@ import type {
 import { DEFAULT_MAX_BYTES, enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
-import {
-	noteRawSpillWritten,
-	planRawSpill,
-	type RawSpillDetails,
-	rawSpillDetails,
-	type RawSpillPlan,
-	releaseRawSpill,
-} from "../xsec/raw-spill";
+import { RawSpillCapture, type RawSpillDetails } from "../xsec/raw-spill";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
@@ -1238,8 +1231,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					await reported;
 				};
 				const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("bash")) ?? {};
-				const rawSpill = await planRawSpill(this.session.settings, { path: artifactPath, id: artifactId });
-				let rawSpillReport: BashRawSpillReport | undefined;
+				const raw = new RawSpillCapture();
+				await raw.plan(this.session.settings, { path: artifactPath, id: artifactId });
 				const wallTimeStart = performance.now();
 				try {
 					const result = await executeBash(options.command, {
@@ -1261,11 +1254,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						filesystem: this.#urlFilesystem(runSignal, options.approvalTier, onReply).shellFilesystem(),
 						artifactPath,
 						artifactId,
-						rawSpill: rawSpill.kind === "spill" ? rawSpill.options : undefined,
-						onRawSpill: report => {
-							rawSpillReport = report;
-							noteRawSpillWritten(rawSpill, report);
-						},
+						...raw.executeOptions,
 						onChunk: chunk => outputTap.append(chunk),
 						onPreview: text => {
 							void report(text, { output: text, async: { state: "running", jobId, type: "bash" } });
@@ -1300,7 +1289,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						wallTimeMs,
 						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
-						rawSpill: rawSpillDetails(rawSpill, rawSpillReport),
+						rawSpill: raw.details(),
 					});
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
@@ -1334,7 +1323,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					throw error;
 				} finally {
-					releaseRawSpill(rawSpill);
+					raw.release();
 				}
 			},
 			{
@@ -2007,13 +1996,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// Allocate artifact for truncated output storage
 		const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("bash")) ?? {};
-		let rawSpillReport: BashRawSpillReport | undefined;
 
 		const interactiveUi = canUseInteractiveBashPty(pty === true, ctx) ? ctx?.ui : undefined;
 		// The interactive PTY never calls executeBash, so it takes no raw-spill budget.
-		const rawSpill: RawSpillPlan = interactiveUi
-			? { kind: "off" }
-			: await planRawSpill(this.session.settings, { path: artifactPath, id: artifactId });
+		const raw = new RawSpillCapture();
+		await raw.plan(this.session.settings, interactiveUi ? undefined : { path: artifactPath, id: artifactId });
 		if (pty && !interactiveUi) {
 			pendingNotices.push("pty requested but unavailable in this environment; ran without a terminal");
 		}
@@ -2063,11 +2050,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}).shellFilesystem(),
 					artifactPath,
 					artifactId,
-					rawSpill: rawSpill.kind === "spill" ? rawSpill.options : undefined,
-					onRawSpill: report => {
-						rawSpillReport = report;
-						noteRawSpillWritten(rawSpill, report);
-					},
+					...raw.executeOptions,
 					// Stream the sink's own inline view rather than re-buffering chunks.
 					onPreview: emitFrame
 						? text => {
@@ -2084,7 +2067,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
 					onSessionShellBusy: () => pendingNotices.push(SESSION_SHELL_BUSY_NOTICE),
-				}).finally(() => releaseRawSpill(rawSpill));
+				}).finally(() => raw.release());
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)
@@ -2118,7 +2101,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs,
 			replies,
 			toolCallId,
-			rawSpill: rawSpillDetails(rawSpill, rawSpillReport),
+			rawSpill: raw.details(),
 		});
 	}
 }

@@ -7,15 +7,15 @@
  * session under `rawSpill.totalRoot`. A spill that would exceed them is not written and the tool result says
  * `skipped: "quota"`; the command still runs.
  *
- * The native run writes the file itself (see `BashRawSpillOptions` in `exec/bash-executor.ts`). The PTY path
- * writes through {@link RawSpillWriter}, which receives the decoded PTY stream: its bytes are UTF-8 of that
- * stream, not the raw byte stream of the terminal.
+ * The native run writes the file itself (see {@link BashRawSpillOptions}). The PTY path writes through
+ * {@link RawSpillWriter}, which receives the decoded PTY stream: its bytes are UTF-8 of that stream, not the raw
+ * byte stream of the terminal.
  */
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { BashRawSpillOptions, BashRawSpillReport } from "../exec/bash-executor";
 import type { Settings } from "../config/settings";
+import type { BashSessionTarget } from "../session/bash-runner";
 import {
 	cfgRawSpillEnabled,
 	cfgRawSpillFileMaxBytes,
@@ -35,6 +35,29 @@ const TOTAL_SCAN_CACHE_MS = 10_000;
 
 /** How deep under `rawSpill.totalRoot` a raw directory is looked for (session and subagent nesting). */
 const TOTAL_SCAN_DEPTH = 8;
+
+/**
+ * How long a timed-out or aborted native run may take to settle before its raw file is left unreported. A run
+ * that settles within the bound reports its file together with the result.
+ */
+const RAW_SPILL_SETTLE_WAIT_MS = 2_000;
+
+/** Where the command's raw output bytes go: a new file, created with mode 0600. */
+export interface BashRawSpillOptions {
+	path: string;
+	/** Bytes kept; output past this is dropped and the report says so. */
+	maxBytes: number;
+}
+
+/** What the raw output file holds once the run has ended. */
+export interface BashRawSpillReport {
+	path: string;
+	bytes: number;
+	sha256: string;
+	truncated: boolean;
+	complete: boolean;
+	error?: string | null;
+}
 
 /** The artifact the spill belongs to: the path and sequence id `allocateOutputArtifact` returned. */
 export interface RawSpillArtifact {
@@ -66,9 +89,14 @@ export interface RawSpillDetails {
 interface TotalScan {
 	at: number;
 	bytes: number;
+	/** The size each spilled file had when this scan read it, by resolved path. */
+	sizes: Map<string, number>;
 }
 
 const totalScans = new Map<string, TotalScan>();
+
+/** Counts the spills finished under each root. A scan that overlaps a finished spill is used once, not cached. */
+const totalEpochs = new Map<string, number>();
 
 /**
  * Bytes that running spills may still write, by session raw dir and by total root (or raw dir when
@@ -167,11 +195,18 @@ export function rawSpillDetails(
 	}
 }
 
-/** Adds the bytes a finished spill wrote to this process's view of the total, so the next budget sees them. */
+/**
+ * Adds the bytes a finished spill wrote to this process's view of the total, so the next budget sees them. A scan
+ * that already read this file counted its partial size, so only the bytes written after that are added.
+ */
 export function noteRawSpillWritten(plan: RawSpillPlan, report: BashRawSpillReport | undefined): void {
 	if (plan.kind !== "spill" || !report || !plan.root) return;
+	totalEpochs.set(plan.root, (totalEpochs.get(plan.root) ?? 0) + 1);
 	const scan = totalScans.get(plan.root);
-	if (scan) scan.bytes += report.bytes;
+	if (!scan) return;
+	const file = path.resolve(report.path);
+	scan.bytes += report.bytes - (scan.sizes.get(file) ?? 0);
+	scan.sizes.set(file, report.bytes);
 }
 
 /**
@@ -243,36 +278,171 @@ export class RawSpillWriter {
 	}
 }
 
+/**
+ * The raw-spill state of one run: its plan (and budget hold), the report the run gave back, and the release.
+ * A run spreads {@link RawSpillCapture.executeOptions} into its options, calls {@link RawSpillCapture.release}
+ * once it has ended, and reads the tool result's `details.rawSpill` from {@link RawSpillCapture.details}.
+ */
+export class RawSpillCapture {
+	#plan: RawSpillPlan = { kind: "off" };
+	#report: BashRawSpillReport | undefined;
+
+	/**
+	 * Plans the run's spill. `artifact` may be a promise, for a user-shell run that first resolves its session;
+	 * without an artifact the run does not spill. The bash runner passes one only for the user-shell PTY path,
+	 * the only path that keeps raw bytes in phase 1 (owner decision, plan §8). The budget hold stays until
+	 * {@link RawSpillCapture.release}; a run whose planning never got that far stays off.
+	 */
+	async plan(settings: Settings, artifact: RawSpillArtifact | Promise<RawSpillArtifact> | undefined): Promise<void> {
+		this.#plan = await planRawSpill(settings, (await artifact) ?? {});
+	}
+
+	/** The run options that carry the spill. Read them after {@link RawSpillCapture.plan}. */
+	get executeOptions(): {
+		rawSpill: BashRawSpillOptions | undefined;
+		onRawSpill: (report: BashRawSpillReport) => void;
+	} {
+		const plan = this.#plan;
+		return {
+			rawSpill: plan.kind === "spill" ? plan.options : undefined,
+			onRawSpill: report => {
+				this.#report = report;
+				noteRawSpillWritten(plan, report);
+			},
+		};
+	}
+
+	/** The `details.rawSpill` value for the result, or `undefined` when there is nothing to report. */
+	details(): RawSpillDetails | undefined {
+		return rawSpillDetails(this.#plan, this.#report);
+	}
+
+	/** Gives back the budget hold. Call it once the run has ended; calling it again does nothing. */
+	release(): void {
+		releaseRawSpill(this.#plan);
+	}
+}
+
+/**
+ * Closes a PTY run's raw file once the run has settled, and reports it. A run that timed out, was cancelled, or
+ * failed to start did not reach its natural end, so its file is never complete.
+ */
+export async function settleSpilledRun<T extends { timedOut?: boolean; cancelled?: boolean }>(
+	spill: RawSpillWriter | undefined,
+	onRawSpill: ((report: BashRawSpillReport) => void) | undefined,
+	started: Promise<T>,
+): Promise<T> {
+	const finish = (stopped: boolean): void => {
+		const report = spill?.close({ stopped });
+		if (report) onRawSpill?.(report);
+	};
+	const result = await started.catch((error: unknown) => {
+		finish(true);
+		throw error;
+	});
+	finish(result.timedOut === true || result.cancelled === true);
+	return result;
+}
+
+/**
+ * Reports a native run's raw file when the run settles. After a timeout or abort the caller may already have
+ * returned, so the report can arrive after the result.
+ */
+export function reportRawSpillWhenSettled(
+	run: Promise<{ rawSpill?: BashRawSpillReport }>,
+	onRawSpill: ((report: BashRawSpillReport) => void) | undefined,
+): void {
+	void run.then(
+		result => {
+			if (result.rawSpill) onRawSpill?.(result.rawSpill);
+		},
+		() => undefined,
+	);
+}
+
+/**
+ * Before a timed-out or aborted native run returns, gives the run a short time to settle, so its raw file is
+ * reported together with the result. A run still unsettled after the bound returns without its file; the file
+ * stays on disk.
+ */
+export async function waitForRawSpillSettle(
+	run: Promise<unknown>,
+	rawSpill: BashRawSpillOptions | undefined,
+): Promise<void> {
+	if (!rawSpill) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const bound = new Promise<void>(resolve => {
+		timer = setTimeout(resolve, RAW_SPILL_SETTLE_WAIT_MS);
+	});
+	await Promise.race([
+		run.then(
+			() => undefined,
+			() => undefined,
+		),
+		bound,
+	]);
+	clearTimeout(timer);
+}
+
+/**
+ * The artifact a user-shell PTY run spills into: its own session's. A transition can end that session while the
+ * run is starting, and the file must still go to the session the run started in.
+ */
+export async function userShellSpillArtifact(target: BashSessionTarget): Promise<RawSpillArtifact> {
+	// The destination may not be set yet while the user_bash hook is still pending; then wait for the
+	// transition to resolve it, as the other paths do.
+	const destination = target.destination ?? (await target.pending);
+	return (await destination?.manager.allocateArtifactPath("bash")) ?? {};
+}
+
+/**
+ * The largest raw file id in a session's artifacts directory, or -1 when there is none. Raw files draw their ids
+ * from the artifact sequence, so a resumed session must skip them even when their artifact log is gone.
+ */
+export async function highestRawSpillId(artifactsDir: string): Promise<number> {
+	let max = -1;
+	for (const entry of await readDirectory(path.join(artifactsDir, RAW_DIR_NAME))) {
+		const match = /^(\d{1,12})\.bin$/u.exec(entry.name);
+		if (match) max = Math.max(max, Number(match[1]));
+	}
+	return max;
+}
+
 async function cachedTotalUsage(root: string): Promise<number> {
 	const now = Date.now();
 	const scan = totalScans.get(root);
 	if (scan && now - scan.at < TOTAL_SCAN_CACHE_MS) return scan.bytes;
-	const bytes = await sumAllRawFiles(root, TOTAL_SCAN_DEPTH);
-	totalScans.set(root, { at: now, bytes });
+	const epoch = totalEpochs.get(root) ?? 0;
+	const sizes = new Map<string, number>();
+	const bytes = await sumAllRawFiles(root, TOTAL_SCAN_DEPTH, sizes);
+	if ((totalEpochs.get(root) ?? 0) === epoch) totalScans.set(root, { at: now, bytes, sizes });
 	return bytes;
 }
 
-async function sumAllRawFiles(dir: string, depth: number): Promise<number> {
+async function sumAllRawFiles(dir: string, depth: number, sizes: Map<string, number>): Promise<number> {
 	const entries = await readDirectory(dir);
 	let total = 0;
 	for (const entry of entries) {
 		if (!entry.isDirectory()) continue;
 		const child = path.join(dir, entry.name);
 		if (entry.name === RAW_DIR_NAME) {
-			total += await sumSpilledFiles(child);
+			total += await sumSpilledFiles(child, sizes);
 		} else if (depth > 0) {
-			total += await sumAllRawFiles(child, depth - 1);
+			total += await sumAllRawFiles(child, depth - 1, sizes);
 		}
 	}
 	return total;
 }
 
-async function sumSpilledFiles(rawDir: string): Promise<number> {
+async function sumSpilledFiles(rawDir: string, sizes?: Map<string, number>): Promise<number> {
 	let total = 0;
 	for (const entry of await readDirectory(rawDir)) {
 		if (!entry.isFile() || !/^\d{1,12}\.bin$/u.test(entry.name)) continue;
+		const file = path.join(rawDir, entry.name);
 		try {
-			total += (await fs.promises.lstat(path.join(rawDir, entry.name))).size;
+			const size = (await fs.promises.lstat(file)).size;
+			sizes?.set(path.resolve(file), size);
+			total += size;
 		} catch {
 			// Removed between the listing and the stat: it no longer uses space.
 		}

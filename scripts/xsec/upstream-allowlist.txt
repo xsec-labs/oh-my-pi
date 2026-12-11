@@ -70,3 +70,5 @@ packages/coding-agent/src/exec/bash-executor.ts 48 packages/coding-agent/test/ba
 packages/coding-agent/src/tools/bash.ts 22 packages/coding-agent/test/bash-*.test.ts packages/coding-agent/test/agent-session-bash-*.test.ts
 packages/coding-agent/src/session/bash-runner.ts 8 packages/coding-agent/test/agent-session-bash-*.test.ts packages/coding-agent/test/bash-session-state.test.ts
 packages/tui/src/tools/bash.ts 13 packages/tui/test/bash-*.test.ts
+# A resumed session's raw spill ids start above the ids already in its raw/ folder (xsec/raw-spill.ts highestRawSpillId), so a new spill never reuses a file name. One import and one line in scanExistingIds.
+packages/coding-agent/src/session/artifacts.ts 3 packages/coding-agent/test/artifacts-*.test.ts

@@ -70,6 +70,34 @@ interface TotalScan {
 
 const totalScans = new Map<string, TotalScan>();
 
+/**
+ * Bytes that running spills may still write, by session raw dir and by total root (or raw dir when
+ * no root is set). A plan takes its full budget here until {@link releaseRawSpill}, so runs planned
+ * in parallel cannot overshoot the caps together; the bytes already on disk are counted separately.
+ */
+const heldBySession = new Map<string, number>();
+const heldByTotal = new Map<string, number>();
+const holds = new WeakMap<RawSpillPlan, { sessionKey: string; totalKey: string; bytes: number }>();
+
+function addHold(held: Map<string, number>, key: string, bytes: number): void {
+	held.set(key, (held.get(key) ?? 0) + bytes);
+}
+
+function dropHold(held: Map<string, number>, key: string, bytes: number): void {
+	const left = (held.get(key) ?? 0) - bytes;
+	if (left > 0) held.set(key, left);
+	else held.delete(key);
+}
+
+/** Gives back a plan's budget hold. Call it once the run has ended; repeated calls do nothing. */
+export function releaseRawSpill(plan: RawSpillPlan): void {
+	const hold = holds.get(plan);
+	if (!hold) return;
+	holds.delete(plan);
+	dropHold(heldBySession, hold.sessionKey, hold.bytes);
+	dropHold(heldByTotal, hold.totalKey, hold.bytes);
+}
+
 /** Whether a path inside an artifacts directory belongs to the raw files (kept out of session exports). */
 export function isRawSpillMember(relative: string): boolean {
 	return relative.split("/").slice(0, -1).includes(RAW_DIR_NAME);
@@ -91,19 +119,27 @@ export async function planRawSpill(settings: Settings, artifact: RawSpillArtifac
 	const root = cfgRawSpillTotalRoot.get(settings);
 	const sessionUsed = await sumSpilledFiles(rawDir);
 	const totalUsed = root ? await cachedTotalUsage(root) : sessionUsed;
+	// The holds are read and this plan's hold is taken below with no await in between, so a plan
+	// that is planned in parallel either sees this hold or was planned before it.
+	const sessionKey = rawDir;
+	const totalKey = root || rawDir;
 	const budget = Math.min(
 		cfgRawSpillFileMaxBytes.get(settings),
-		cfgRawSpillSessionMaxBytes.get(settings) - sessionUsed,
-		cfgRawSpillTotalMaxBytes.get(settings) - totalUsed,
+		cfgRawSpillSessionMaxBytes.get(settings) - sessionUsed - (heldBySession.get(sessionKey) ?? 0),
+		cfgRawSpillTotalMaxBytes.get(settings) - totalUsed - (heldByTotal.get(totalKey) ?? 0),
 	);
 	if (!Number.isSafeInteger(budget)) return { kind: "error", error: "rawSpill cap is not an integer" };
 	if (budget <= 0) return { kind: "quota" };
 
-	return {
+	const plan: RawSpillPlan = {
 		kind: "spill",
 		options: { path: path.join(rawDir, `${artifact.id}.bin`), maxBytes: budget },
 		root,
 	};
+	addHold(heldBySession, sessionKey, budget);
+	addHold(heldByTotal, totalKey, budget);
+	holds.set(plan, { sessionKey, totalKey, bytes: budget });
+	return plan;
 }
 
 /** The `details.rawSpill` value for a run, or `undefined` when the run has nothing to report. */
@@ -180,14 +216,18 @@ export class RawSpillWriter {
 		this.#bytes += part.length;
 	}
 
-	close(): BashRawSpillReport {
+	/**
+	 * `stopped` is set when the run timed out, was cancelled or never started its output: such a capture is
+	 * never complete, even when every chunk it got fit within the budget.
+	 */
+	close(options: { stopped?: boolean } = {}): BashRawSpillReport {
 		this.#closeFd();
 		return {
 			path: this.#options.path,
 			bytes: this.#bytes,
 			sha256: this.#hash.digest("hex"),
 			truncated: this.#truncated,
-			complete: this.#error === undefined && !this.#truncated,
+			complete: !options.stopped && this.#error === undefined && !this.#truncated,
 			error: this.#error ?? null,
 		};
 	}

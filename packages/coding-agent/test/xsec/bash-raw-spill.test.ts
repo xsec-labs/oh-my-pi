@@ -3,9 +3,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { type BashRawSpillReport, type BashResult, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 const MIB = 1024 * 1024;
@@ -248,6 +251,73 @@ describe("bash raw spill", () => {
 	});
 });
 
+// Each run takes its spill budget up front and must give it back when it ends. Without the
+// release, the first run keeps all 1000 bytes and the second run finds no budget left.
+describe("bash raw spill budget on the agent bash tool", () => {
+	let cwd: string;
+	let manager: AsyncJobManager;
+	let counter: number;
+
+	beforeEach(() => {
+		cwd = fs.mkdtempSync(path.join(os.tmpdir(), "bash-raw-budget-"));
+		fs.mkdirSync(path.join(cwd, "artifacts"));
+		manager = new AsyncJobManager({});
+		counter = 0;
+	});
+
+	afterEach(async () => {
+		await manager.dispose();
+		removeSyncWithRetries(cwd);
+	});
+
+	function bashTool(options: { asyncJobs?: boolean } = {}): BashTool {
+		const session: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionId: () => cwd,
+			getSessionSpawns: () => "*",
+			...(options.asyncJobs === false ? {} : { asyncJobManager: manager }),
+			allocateOutputArtifact: async () => {
+				const id = String(counter++);
+				return { id, path: path.join(cwd, "artifacts", `${id}.log`) };
+			},
+			settings: Settings.isolated({ "rawSpill.fileMaxBytes": 1000, "rawSpill.sessionMaxBytes": 1000 }),
+		};
+		return new BashTool(session);
+	}
+
+	function rawSpillFiles(): string[] {
+		const rawDir = path.join(cwd, "artifacts", "raw");
+		if (!fs.existsSync(rawDir)) return [];
+		return fs.readdirSync(rawDir).filter(name => name.endsWith(".bin"));
+	}
+
+	it.skipIf(process.platform === "win32")(
+		"gives a foreground run's budget back when it ends, so the next run can still spill",
+		async () => {
+			// No job manager: a foreground run then takes the direct executeBash path. With one, auto-background
+			// routes it through the managed job path instead, which the background test below covers.
+			const tool = bashTool({ asyncJobs: false });
+			await tool.execute("call-0", { command: "printf 'one\\n'" });
+			await tool.execute("call-1", { command: "printf 'two\\n'" });
+			expect(rawSpillFiles()).toHaveLength(2);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"gives a background run's budget back when it ends, so the next run can still spill",
+		async () => {
+			const tool = bashTool();
+			await tool.execute("call-0", { command: "printf 'one\\n'", async: true });
+			await manager.waitForAll();
+			await tool.execute("call-1", { command: "printf 'two\\n'", async: true });
+			await manager.waitForAll();
+			expect(rawSpillFiles()).toHaveLength(2);
+		},
+	);
+});
+
 // The user shell spills only on its PTY path (plan §8, phase 1). That path takes a zsh
 // or fish user shell (bash-executor.ts usePty; bash takes the snapshot path), so these
 // tests pin zsh. Windows keeps a placeholder path: the tests below return early there.
@@ -304,6 +374,51 @@ describe("bash raw spill on the user shell PTY", () => {
 		expect(report.complete).toBe(true);
 		expect(report.truncated).toBe(false);
 	}, 30_000);
+
+	it("marks the PTY stream of a user shell run that timed out as incomplete", async () => {
+		if (process.platform === "win32") return;
+		const spillPath = path.join(tempDir, "pty-timeout.raw");
+		const reports: BashRawSpillReport[] = [];
+		const result = await executeBash("printf 'before\\n'; sleep 30", {
+			cwd: tempDir,
+			timeout: 1_000,
+			useUserShell: true,
+			rawSpill: { path: spillPath, maxBytes: RAW_CAP },
+			onRawSpill: report => reports.push(report),
+			pty: { cols: 80, rows: 24, onStdin: () => {}, onChunk: () => {} },
+		});
+		expect(result.timedOut).toBe(true);
+		expect(reports).toHaveLength(1);
+		const [report] = reports;
+		if (!report) return;
+		expect(report.complete).toBe(false);
+	}, 30_000);
+
+	it("marks the PTY stream of an aborted user shell run as incomplete", async () => {
+		if (process.platform === "win32") return;
+		const spillPath = path.join(tempDir, "pty-abort.raw");
+		const reports: BashRawSpillReport[] = [];
+		const controller = new AbortController();
+		const abortTimer = setTimeout(() => controller.abort(), 500);
+		try {
+			const result = await executeBash("printf 'before\\n'; sleep 30", {
+				cwd: tempDir,
+				timeout: 60_000,
+				signal: controller.signal,
+				useUserShell: true,
+				rawSpill: { path: spillPath, maxBytes: RAW_CAP },
+				onRawSpill: report => reports.push(report),
+				pty: { cols: 80, rows: 24, onStdin: () => {}, onChunk: () => {} },
+			});
+			expect(result.cancelled).toBe(true);
+		} finally {
+			clearTimeout(abortTimer);
+		}
+		expect(reports).toHaveLength(1);
+		const [report] = reports;
+		if (!report) return;
+		expect(report.complete).toBe(false);
+	}, 60_000);
 
 	it("does not spill a user shell run that takes the native path, so the gate in the executor holds", async () => {
 		if (process.platform === "win32") return;

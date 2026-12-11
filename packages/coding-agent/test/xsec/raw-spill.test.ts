@@ -11,6 +11,7 @@ import {
 	planRawSpill,
 	RawSpillWriter,
 	rawSpillDetails,
+	releaseRawSpill,
 } from "@oh-my-pi/pi-coding-agent/xsec/raw-spill";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -126,10 +127,41 @@ describe("raw spill plan", () => {
 			complete: true,
 			error: null,
 		});
+		releaseRawSpill(first);
 		const second = await planRawSpill(settings, artifactIn(path.join(root, "s2"), "1"));
 
 		expect(second.kind).toBe("spill");
 		if (second.kind === "spill") expect(second.options.maxBytes).toBe(400);
+	});
+
+	it("holds the budget of a spill that is still running, so plans made in parallel cannot both take it", async () => {
+		const session = path.join(tempDir, "session");
+		const settings = Settings.isolated({ "rawSpill.fileMaxBytes": 800, "rawSpill.sessionMaxBytes": 1000 });
+
+		const plans = await Promise.all([
+			planRawSpill(settings, artifactIn(session, "1")),
+			planRawSpill(settings, artifactIn(session, "2")),
+		]);
+
+		const budgets = plans.flatMap(plan => (plan.kind === "spill" ? [plan.options.maxBytes] : []));
+		expect(budgets.sort((a, b) => a - b)).toEqual([200, 800]);
+	});
+
+	it("gives a finished run's budget back once, and a second release does not give it back again", async () => {
+		const session = path.join(tempDir, "session");
+		const settings = Settings.isolated({ "rawSpill.fileMaxBytes": 800, "rawSpill.sessionMaxBytes": 1000 });
+		const first = await planRawSpill(settings, artifactIn(session, "1"));
+		const second = await planRawSpill(settings, artifactIn(session, "2"));
+		if (first.kind !== "spill" || second.kind !== "spill") throw new Error("expected two spill plans");
+
+		releaseRawSpill(first);
+		const third = await planRawSpill(settings, artifactIn(session, "3"));
+		expect(third).toMatchObject({ kind: "spill", options: { maxBytes: 800 } });
+
+		releaseRawSpill(second);
+		releaseRawSpill(second);
+		const fourth = await planRawSpill(settings, artifactIn(session, "4"));
+		expect(fourth).toMatchObject({ kind: "spill", options: { maxBytes: 200 } });
 	});
 
 	it("reports an error, not a quota, when the raw directory cannot be created", async () => {

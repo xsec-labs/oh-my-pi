@@ -12,7 +12,7 @@ import {
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
-import { noteRawSpillWritten, planRawSpill } from "../xsec/raw-spill";
+import { noteRawSpillWritten, planRawSpill, type RawSpillPlan, releaseRawSpill } from "../xsec/raw-spill";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -129,11 +129,13 @@ export class BashRunner {
 			const abortController = new AbortController();
 			this.#abortControllers.add(abortController);
 			let result: BashResult;
+			// Holds the spill budget until the command ends; stays "off" if planning never got that far.
+			let rawSpill: RawSpillPlan = { kind: "off" };
 			try {
 				// Only the user-shell PTY path keeps raw bytes in phase 1 (owner decision, plan §8).
-				const rawSpill = await planRawSpill(
+				rawSpill = await planRawSpill(
 					this.#host.settings,
-					options?.pty === undefined ? {} : await this.#host.sessionManager.allocateArtifactPath("bash"),
+					options?.pty === undefined ? {} : await this.#allocateUserShellSpill(target),
 				);
 				result = await executeBashCommand(command, {
 					rawSpill: rawSpill.kind === "spill" ? rawSpill.options : undefined,
@@ -153,6 +155,7 @@ export class BashRunner {
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
+				releaseRawSpill(rawSpill);
 			}
 			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;
@@ -302,6 +305,13 @@ export class BashRunner {
 				logger.warn("Failed to close detached bash session writer", { error: String(error) });
 			});
 		}
+	}
+
+	async #allocateUserShellSpill(target: BashSessionTarget): Promise<{ id?: string; path?: string }> {
+		// The run's own session. A transition can end while its user_bash hook is still pending, so the
+		// destination may not be set yet; then wait for the transition to resolve it, as the other paths do.
+		const destination = target.destination ?? (await target.pending);
+		return (await destination?.manager.allocateArtifactPath("bash")) ?? {};
 	}
 
 	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {

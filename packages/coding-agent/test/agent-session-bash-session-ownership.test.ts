@@ -56,6 +56,7 @@ describe("AgentSession bash session ownership", () => {
 		sessionManager: SessionManager = SessionManager.inMemory(tempDir.path()),
 		extensionRunner?: ExtensionRunner,
 		responseContent: () => string[] = () => ["Done"],
+		settings: Settings = Settings.isolated({ "compaction.enabled": false }),
 	): AgentSession {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
@@ -69,7 +70,7 @@ describe("AgentSession bash session ownership", () => {
 		session = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings,
 			modelRegistry,
 			extensionRunner,
 		});
@@ -557,6 +558,75 @@ describe("AgentSession bash session ownership", () => {
 						entry.message.output.includes(`artifact://${artifactId}`),
 				),
 		).toBe(true);
+	});
+
+	it("spills a user shell PTY run into the session it started in when a transition ends its hook first", async () => {
+		const sessionDir = path.join(tempDir.path(), "sessions");
+		const hookGate = Promise.withResolvers<undefined>();
+		const emitUserBash = vi.fn(() => hookGate.promise);
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "user_bash"),
+			emitUserBash,
+			getRegisteredTool: vi.fn(() => undefined),
+			emit: vi.fn().mockResolvedValue(undefined),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
+		} as unknown as ExtensionRunner;
+		createSession(SessionManager.create(tempDir.path(), sessionDir), extensionRunner);
+		const oldSessionFile = await seedPersistedSession();
+		const oldRawDir = path.join(oldSessionFile.slice(0, -6), "raw");
+		const spillPaths: Array<string | undefined> = [];
+		vi.spyOn(bashExecutor, "executeBash").mockImplementation(async (_command, options) => {
+			spillPaths.push(options?.rawSpill?.path);
+			return bashResult;
+		});
+
+		const bashPromise = session.executeBash("pty-command", undefined, {
+			useUserShell: true,
+			pty: { cols: 80, rows: 24, onChunk: () => {} },
+		});
+		expect(emitUserBash).toHaveBeenCalledTimes(1);
+		await session.newSession();
+		hookGate.resolve(undefined);
+		await bashPromise;
+
+		expect(spillPaths).toHaveLength(1);
+		expect(spillPaths[0]).toBeDefined();
+		expect(spillPaths[0]?.startsWith(oldRawDir + path.sep)).toBe(true);
+	});
+
+	it("gives a user shell PTY run's spill budget back when the run ends, so a later run can still spill", async () => {
+		const sessionDir = path.join(tempDir.path(), "sessions");
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "user_bash"),
+			emitUserBash: vi.fn().mockResolvedValue(undefined),
+			getRegisteredTool: vi.fn(() => undefined),
+			emit: vi.fn().mockResolvedValue(undefined),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
+		} as unknown as ExtensionRunner;
+		createSession(
+			SessionManager.create(tempDir.path(), sessionDir),
+			extensionRunner,
+			undefined,
+			Settings.isolated({
+				"compaction.enabled": false,
+				"rawSpill.fileMaxBytes": 1000,
+				"rawSpill.sessionMaxBytes": 1000,
+			}),
+		);
+		await seedPersistedSession();
+		const spillPaths: Array<string | undefined> = [];
+		vi.spyOn(bashExecutor, "executeBash").mockImplementation(async (_command, options) => {
+			spillPaths.push(options?.rawSpill?.path);
+			return bashResult;
+		});
+		const pty = { cols: 80, rows: 24, onChunk: () => {} };
+
+		await session.executeBash("pty-first", undefined, { useUserShell: true, pty });
+		await session.executeBash("pty-second", undefined, { useUserShell: true, pty });
+
+		expect(spillPaths).toHaveLength(2);
+		expect(spillPaths[0]).toBeDefined();
+		expect(spillPaths[1]).toBeDefined();
 	});
 
 	it("does not recreate a dropped session for a late bash result or artifact", async () => {

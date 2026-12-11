@@ -707,10 +707,17 @@ async function executeUserShellPty(run: {
 			});
 		},
 	);
-	const result = await started.finally(() => {
-		const report = spill?.close();
+	// A run that timed out, was cancelled, or failed to start did not reach its natural end,
+	// so its raw file is not complete; the native spill marks the same runs incomplete.
+	const finishSpill = (stopped: boolean): void => {
+		const report = spill?.close({ stopped });
 		if (report) run.onRawSpill?.(report);
+	};
+	const result = await started.catch((error: unknown) => {
+		finishSpill(true);
+		throw error;
 	});
+	finishSpill(result.timedOut || result.cancelled);
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,

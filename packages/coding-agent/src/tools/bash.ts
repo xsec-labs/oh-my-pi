@@ -34,7 +34,14 @@ import type {
 import { DEFAULT_MAX_BYTES, enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
-import { noteRawSpillWritten, planRawSpill, type RawSpillDetails, rawSpillDetails } from "../xsec/raw-spill";
+import {
+	noteRawSpillWritten,
+	planRawSpill,
+	type RawSpillDetails,
+	rawSpillDetails,
+	type RawSpillPlan,
+	releaseRawSpill,
+} from "../xsec/raw-spill";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
@@ -1326,6 +1333,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						async: { state: runSignal.aborted ? "cancelled" : "failed", jobId, type: "bash" },
 					});
 					throw error;
+				} finally {
+					releaseRawSpill(rawSpill);
 				}
 			},
 			{
@@ -1998,10 +2007,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// Allocate artifact for truncated output storage
 		const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("bash")) ?? {};
-		const rawSpill = await planRawSpill(this.session.settings, { path: artifactPath, id: artifactId });
 		let rawSpillReport: BashRawSpillReport | undefined;
 
 		const interactiveUi = canUseInteractiveBashPty(pty === true, ctx) ? ctx?.ui : undefined;
+		// The interactive PTY never calls executeBash, so it takes no raw-spill budget.
+		const rawSpill: RawSpillPlan = interactiveUi
+			? { kind: "off" }
+			: await planRawSpill(this.session.settings, { path: artifactPath, id: artifactId });
 		if (pty && !interactiveUi) {
 			pendingNotices.push("pty requested but unavailable in this environment; ran without a terminal");
 		}
@@ -2072,7 +2084,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
 					onSessionShellBusy: () => pendingNotices.push(SESSION_SHELL_BUSY_NOTICE),
-				});
+				}).finally(() => releaseRawSpill(rawSpill));
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)

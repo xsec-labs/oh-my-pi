@@ -133,7 +133,7 @@ export class BashRunner {
 			try {
 				await raw.plan(
 					this.#host.settings,
-					options?.pty === undefined ? undefined : userShellSpillArtifact(target),
+					options?.pty === undefined ? undefined : () => userShellSpillArtifact(target),
 				);
 				result = await executeBashCommand(command, {
 					...raw.executeOptions,

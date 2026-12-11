@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -9,6 +9,7 @@ import {
 	isRawSpillMember,
 	noteRawSpillWritten,
 	planRawSpill,
+	RawSpillCapture,
 	RawSpillWriter,
 	rawSpillDetails,
 	releaseRawSpill,
@@ -203,6 +204,139 @@ describe("raw spill plan", () => {
 
 		expect(plan.kind).toBe("error");
 		expect(rawSpillDetails(plan, undefined)?.skipped).toBe("error");
+	});
+});
+
+describe("RawSpillCapture", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-capture-"));
+	});
+
+	afterEach(() => {
+		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	it("does not resolve the artifact when spilling is off", async () => {
+		let resolved = false;
+		const capture = new RawSpillCapture();
+		await capture.plan(Settings.isolated({ "rawSpill.enabled": false }), () => {
+			resolved = true;
+			return Promise.resolve({ path: path.join(tempDir, "bash-1.txt"), id: "1" });
+		});
+
+		expect(resolved).toBe(false);
+		expect(capture.executeOptions.rawSpill).toBeUndefined();
+		expect(capture.details()).toBeUndefined();
+	});
+
+	it("reports an error and still runs the command when the artifact cannot be resolved", async () => {
+		const capture = new RawSpillCapture();
+		await capture.plan(Settings.isolated({}), () => Promise.reject(new Error("no session")));
+
+		expect(capture.executeOptions.rawSpill).toBeUndefined();
+		expect(capture.details()).toEqual({ skipped: "error", error: "no session" });
+	});
+});
+
+describe("RawSpillWriter partial writes", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-partial-"));
+	});
+
+	afterEach(() => {
+		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	it("counts the bytes a failed write already put on disk in the size and the sha256", () => {
+		const file = path.join(tempDir, "partial.bin");
+		const writer = new RawSpillWriter({ path: file, maxBytes: 100 });
+		const realWriteSync = fs.writeSync;
+		let calls = 0;
+		const spy = vi.spyOn(fs, "writeSync").mockImplementation(((
+			fd: number,
+			data: Uint8Array,
+			offset: number,
+			length: number,
+		) => {
+			calls++;
+			if (calls > 1) throw new Error("disk full");
+			return realWriteSync(fd, data, offset, Math.min(length, 3));
+		}) as typeof fs.writeSync);
+		try {
+			writer.write("abcdef");
+		} finally {
+			spy.mockRestore();
+		}
+		const report = writer.close();
+
+		expect(report.bytes).toBe(3);
+		expect(report.sha256).toBe(sha256(Buffer.from("abc")));
+		expect(report.error).toBe("disk full");
+		expect(report.complete).toBe(false);
+		expect(fs.readFileSync(file)).toEqual(Buffer.from("abc"));
+	});
+});
+
+describe("raw spill total scan", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-total-"));
+	});
+
+	afterEach(() => {
+		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	it("does not plan past the total cap when a spill finishes while the total is being scanned", async () => {
+		const root = path.join(tempDir, "sessions");
+		const settings = Settings.isolated({
+			"rawSpill.fileMaxBytes": 1000,
+			"rawSpill.sessionMaxBytes": 10_000,
+			"rawSpill.totalMaxBytes": 1000,
+			"rawSpill.totalRoot": root,
+		});
+		const planA = await planRawSpill(settings, { path: path.join(root, "a", "artifacts", "bash-1.txt"), id: "1" });
+		if (planA.kind !== "spill") throw new Error(`expected a spill, got ${planA.kind}`);
+		const fileA = planA.options.path;
+		// A's raw file exists and is still empty when the scan reads it.
+		fs.writeFileSync(fileA, Buffer.alloc(0));
+
+		const realLstat = fs.promises.lstat.bind(fs.promises);
+		let finished = false;
+		const spy = vi.spyOn(fs.promises, "lstat").mockImplementation((async (file: fs.PathLike) => {
+			const stats = await realLstat(file);
+			if (!finished && String(file) === fileA) {
+				// A finishes after the scan read its size: the bytes land on disk and A's budget hold is released.
+				finished = true;
+				const bytes = Buffer.alloc(600, 0x61);
+				fs.writeFileSync(fileA, bytes);
+				noteRawSpillWritten(planA, {
+					path: fileA,
+					bytes: bytes.length,
+					sha256: sha256(bytes),
+					truncated: false,
+					complete: true,
+				});
+				releaseRawSpill(planA);
+			}
+			return stats;
+		}) as unknown as typeof fs.promises.lstat);
+		// Move past the scan cache so planB rescans the total instead of reusing planA's stale scan.
+		const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11_000);
+		try {
+			const planB = await planRawSpill(settings, { path: path.join(root, "b", "artifacts", "bash-1.txt"), id: "1" });
+
+			expect(planB.kind).toBe("spill");
+			if (planB.kind === "spill") expect(planB.options.maxBytes).toBe(400);
+		} finally {
+			clock.mockRestore();
+			spy.mockRestore();
+		}
 	});
 });
 

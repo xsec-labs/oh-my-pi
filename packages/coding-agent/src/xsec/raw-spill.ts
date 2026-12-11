@@ -11,7 +11,6 @@
  * {@link RawSpillWriter}, which receives the decoded PTY stream: its bytes are UTF-8 of that stream, not the raw
  * byte stream of the terminal.
  */
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Settings } from "../config/settings";
@@ -35,6 +34,12 @@ const TOTAL_SCAN_CACHE_MS = 10_000;
 
 /** How deep under `rawSpill.totalRoot` a raw directory is looked for (session and subagent nesting). */
 const TOTAL_SCAN_DEPTH = 8;
+
+/**
+ * How many scans of the total under `rawSpill.totalRoot` are tried while spills finish during them. A total that
+ * still moves after this many scans is not trusted, and the run does not spill.
+ */
+const TOTAL_SCAN_ATTEMPTS = 3;
 
 /**
  * How long a timed-out or aborted native run may take to settle before its raw file is left unreported. A run
@@ -147,6 +152,9 @@ export async function planRawSpill(settings: Settings, artifact: RawSpillArtifac
 	const root = cfgRawSpillTotalRoot.get(settings);
 	const sessionUsed = await sumSpilledFiles(rawDir);
 	const totalUsed = root ? await cachedTotalUsage(root) : sessionUsed;
+	if (totalUsed === undefined) {
+		return { kind: "error", error: "rawSpill total usage kept changing during its scan; raw output not kept" };
+	}
 	// The holds are read and this plan's hold is taken below with no await in between, so a plan
 	// that is planned in parallel either sees this hold or was planned before it.
 	const sessionKey = rawDir;
@@ -215,7 +223,7 @@ export function noteRawSpillWritten(plan: RawSpillPlan, report: BashRawSpillRepo
  */
 export class RawSpillWriter {
 	readonly #options: BashRawSpillOptions;
-	readonly #hash = createHash("sha256");
+	readonly #hash = new Bun.CryptoHasher("sha256");
 	#fd: number | undefined;
 	#bytes = 0;
 	#truncated = false;
@@ -240,15 +248,16 @@ export class RawSpillWriter {
 		try {
 			let offset = 0;
 			while (offset < part.length) {
-				offset += fs.writeSync(this.#fd, part, offset, part.length - offset);
+				const written = fs.writeSync(this.#fd, part, offset, part.length - offset);
+				// Counted per write: bytes a failed write already put on disk still belong in the size and the sha256.
+				this.#hash.update(part.subarray(offset, offset + written));
+				this.#bytes += written;
+				offset += written;
 			}
 		} catch (err) {
 			this.#error = errorMessage(err);
 			this.#closeFd();
-			return;
 		}
-		this.#hash.update(part);
-		this.#bytes += part.length;
 	}
 
 	/**
@@ -288,13 +297,26 @@ export class RawSpillCapture {
 	#report: BashRawSpillReport | undefined;
 
 	/**
-	 * Plans the run's spill. `artifact` may be a promise, for a user-shell run that first resolves its session;
+	 * Plans the run's spill. `artifact` may be a function, for a user-shell run that first resolves its session (it is called only when
+	 * spilling is on);
 	 * without an artifact the run does not spill. The bash runner passes one only for the user-shell PTY path,
 	 * the only path that keeps raw bytes in phase 1 (owner decision, plan §8). The budget hold stays until
-	 * {@link RawSpillCapture.release}; a run whose planning never got that far stays off.
+	 * {@link RawSpillCapture.release}. A planning failure is reported as `skipped: "error"`; the command runs either way.
 	 */
-	async plan(settings: Settings, artifact: RawSpillArtifact | Promise<RawSpillArtifact> | undefined): Promise<void> {
-		this.#plan = await planRawSpill(settings, (await artifact) ?? {});
+	async plan(
+		settings: Settings,
+		artifact: RawSpillArtifact | (() => Promise<RawSpillArtifact>) | undefined,
+	): Promise<void> {
+		if (artifact === undefined || !cfgRawSpillEnabled.get(settings)) {
+			this.#plan = { kind: "off" };
+			return;
+		}
+		try {
+			const resolved = typeof artifact === "function" ? await artifact() : artifact;
+			this.#plan = await planRawSpill(settings, resolved);
+		} catch (err) {
+			this.#plan = { kind: "error", error: errorMessage(err) };
+		}
 	}
 
 	/** The run options that carry the spill. Read them after {@link RawSpillCapture.plan}. */
@@ -370,16 +392,14 @@ export async function waitForRawSpillSettle(
 	rawSpill: BashRawSpillOptions | undefined,
 ): Promise<void> {
 	if (!rawSpill) return;
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const bound = new Promise<void>(resolve => {
-		timer = setTimeout(resolve, RAW_SPILL_SETTLE_WAIT_MS);
-	});
+	const bound = Promise.withResolvers<void>();
+	const timer = setTimeout(bound.resolve, RAW_SPILL_SETTLE_WAIT_MS);
 	await Promise.race([
 		run.then(
 			() => undefined,
 			() => undefined,
 		),
-		bound,
+		bound.promise,
 	]);
 	clearTimeout(timer);
 }
@@ -408,15 +428,22 @@ export async function highestRawSpillId(artifactsDir: string): Promise<number> {
 	return max;
 }
 
-async function cachedTotalUsage(root: string): Promise<number> {
+async function cachedTotalUsage(root: string): Promise<number | undefined> {
 	const now = Date.now();
 	const scan = totalScans.get(root);
 	if (scan && now - scan.at < TOTAL_SCAN_CACHE_MS) return scan.bytes;
-	const epoch = totalEpochs.get(root) ?? 0;
-	const sizes = new Map<string, number>();
-	const bytes = await sumAllRawFiles(root, TOTAL_SCAN_DEPTH, sizes);
-	if ((totalEpochs.get(root) ?? 0) === epoch) totalScans.set(root, { at: now, bytes, sizes });
-	return bytes;
+	for (let attempt = 0; attempt < TOTAL_SCAN_ATTEMPTS; attempt++) {
+		const epoch = totalEpochs.get(root) ?? 0;
+		const sizes = new Map<string, number>();
+		const bytes = await sumAllRawFiles(root, TOTAL_SCAN_DEPTH, sizes);
+		// A spill that finished during the scan may have been read at its partial size, and its hold is gone by
+		// now: the total is used only when no spill finished while it was read.
+		if ((totalEpochs.get(root) ?? 0) === epoch) {
+			totalScans.set(root, { at: now, bytes, sizes });
+			return bytes;
+		}
+	}
+	return undefined;
 }
 
 async function sumAllRawFiles(dir: string, depth: number, sizes: Map<string, number>): Promise<number> {

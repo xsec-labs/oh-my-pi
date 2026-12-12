@@ -13,6 +13,7 @@ import {
 	rawSpillDetails,
 	releaseRawSpill,
 	reportRawSpillWhenSettled,
+	waitForRawSpillSettle,
 } from "@oh-my-pi/pi-coding-agent/xsec/raw-spill";
 import { isEnoent, removeSyncWithRetries, removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -327,6 +328,34 @@ describe("RawSpillCapture", () => {
 		expect(await Bun.file(file).exists()).toBe(false);
 		expect(capture.details()).toBeUndefined();
 		// If the file were kept, its 300 bytes would leave the next run only 200.
+		const next = new RawSpillCapture();
+		await next.plan(settings, { path: path.join(session, "bash-2.txt"), id: "2" });
+		expect(next.executeOptions.rawSpill).toMatchObject({ maxBytes: 500 });
+	});
+
+	it("stops waiting on a run that has not settled, and drops its file when it settles after the result", async () => {
+		const settings = Settings.isolated({ "rawSpill.fileMaxBytes": 800, "rawSpill.sessionMaxBytes": 500 });
+		const session = path.join(tempDir, "session");
+		const { capture, file, report } = await planWithFile(settings, session);
+
+		// The run is still going when its caller gives up. The wait is bounded, so it returns and the result goes
+		// out without the file; the file stays on disk until the run reports it.
+		const run = Promise.withResolvers<{ rawSpill?: BashRawSpillReport }>();
+		const waitStarted = Date.now();
+		await waitForRawSpillSettle(run.promise, capture.executeOptions.rawSpill);
+		expect(Date.now() - waitStarted).toBeGreaterThanOrEqual(1_500);
+		expect(await Bun.file(file).exists()).toBe(true);
+
+		// The run settles after the result went out, so its report is late and its file is dropped.
+		reportRawSpillWhenSettled(run.promise, capture.executeOptions.onRawSpill, () => true);
+		run.resolve({ rawSpill: report });
+		await run.promise;
+		await waitUntilGone(file);
+		capture.release();
+
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(capture.details()).toBeUndefined();
+		// If the late file were kept, its 300 bytes would leave the next run only 200.
 		const next = new RawSpillCapture();
 		await next.plan(settings, { path: path.join(session, "bash-2.txt"), id: "2" });
 		expect(next.executeOptions.rawSpill).toMatchObject({ maxBytes: 500 });

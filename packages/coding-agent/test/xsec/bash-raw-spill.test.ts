@@ -95,7 +95,7 @@ describe("bash raw spill", () => {
 		expect(report.complete).toBe(true);
 		expect(report.error ?? null).toBeNull();
 		expect(report.sha256).toBe(sha256(bytes));
-		const onDisk = Buffer.from(await Bun.file(spillPath).arrayBuffer());
+		const onDisk = await fs.promises.readFile(spillPath);
 		expect(onDisk.length).toBe(bytes.length);
 		expect(sha256(onDisk)).toBe(sha256(bytes));
 		if (process.platform !== "win32") {
@@ -163,7 +163,7 @@ describe("bash raw spill", () => {
 		expect(report.bytes).toBe(cap);
 		const kept = bytes.subarray(0, cap);
 		expect(report.sha256).toBe(sha256(kept));
-		expect(sha256(Buffer.from(await Bun.file(spillPath).arrayBuffer()))).toBe(sha256(kept));
+		expect(sha256(await fs.promises.readFile(spillPath))).toBe(sha256(kept));
 	});
 
 	it("refuses to replace a file that already exists and says why", async () => {
@@ -221,7 +221,7 @@ describe("bash raw spill", () => {
 		});
 		expect(result.timedOut).toBe(true);
 		const report = await delivered.promise;
-		const onDisk = Buffer.from(await Bun.file(spillPath).arrayBuffer());
+		const onDisk = await fs.promises.readFile(spillPath);
 		expect(onDisk.toString("utf8")).toBe("before");
 		expect(report.bytes).toBe(onDisk.length);
 		expect(report.sha256).toBe(sha256(onDisk));
@@ -246,7 +246,7 @@ describe("bash raw spill", () => {
 			clearTimeout(abortTimer);
 		}
 		const report = await delivered.promise;
-		const onDisk = Buffer.from(await Bun.file(spillPath).arrayBuffer());
+		const onDisk = await fs.promises.readFile(spillPath);
 		expect(onDisk.toString("utf8")).toBe("before");
 		expect(report.bytes).toBe(onDisk.length);
 		expect(report.sha256).toBe(sha256(onDisk));
@@ -376,7 +376,7 @@ describe("bash raw spill on the user shell PTY", () => {
 		expect(reports).toHaveLength(1);
 		const [report] = reports;
 		if (!report) return;
-		const onDisk = Buffer.from(await Bun.file(spillPath).arrayBuffer());
+		const onDisk = await fs.promises.readFile(spillPath);
 		expect(onDisk.toString("utf8")).toContain("pty-first");
 		expect(onDisk.toString("utf8")).toContain("pty-second");
 		expect(report.path).toBe(spillPath);

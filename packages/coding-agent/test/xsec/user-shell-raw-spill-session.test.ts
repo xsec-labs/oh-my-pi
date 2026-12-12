@@ -31,7 +31,7 @@ describe("user shell PTY raw spill and the session it started in", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-user-shell-raw-spill-");
+		tempDir = await TempDir.create("@pi-user-shell-raw-spill-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -41,7 +41,7 @@ describe("user shell PTY raw spill and the session it started in", () => {
 		vi.restoreAllMocks();
 		await session?.dispose();
 		authStorage.close();
-		tempDir.removeSync();
+		await tempDir.remove();
 		resetSettingsForTest();
 	});
 

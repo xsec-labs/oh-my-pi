@@ -14,7 +14,7 @@ import {
 	releaseRawSpill,
 	reportRawSpillWhenSettled,
 } from "@oh-my-pi/pi-coding-agent/xsec/raw-spill";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { isEnoent, removeSyncWithRetries, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function sha256(bytes: Uint8Array): string {
 	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
@@ -27,15 +27,25 @@ async function waitUntilGone(file: string): Promise<void> {
 	}
 }
 
+async function pathExists(target: string): Promise<boolean> {
+	try {
+		await fs.promises.stat(target);
+		return true;
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		throw err;
+	}
+}
+
 describe("raw spill plan", () => {
 	let tempDir: string;
 
-	beforeEach(() => {
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-unit-"));
+	beforeEach(async () => {
+		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "raw-spill-unit-"));
 	});
 
-	afterEach(() => {
-		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	afterEach(async () => {
+		if (tempDir) await removeWithRetries(tempDir);
 	});
 
 	// The artifact of a run is `<session>/bash-<id>.txt`; its raw files go to `<session>/raw/`.
@@ -43,9 +53,8 @@ describe("raw spill plan", () => {
 		return { path: path.join(session, `bash-${id}.txt`), id };
 	}
 
-	function writeRawFile(rawDir: string, name: string, bytes: number): void {
-		fs.mkdirSync(rawDir, { recursive: true });
-		fs.writeFileSync(path.join(rawDir, name), Buffer.alloc(bytes, 0x61));
+	async function writeRawFile(rawDir: string, name: string, bytes: number): Promise<void> {
+		await Bun.write(path.join(rawDir, name), Buffer.alloc(bytes, 0x61));
 	}
 
 	it("does nothing when rawSpill.enabled is false, and creates no raw directory", async () => {
@@ -55,7 +64,7 @@ describe("raw spill plan", () => {
 		const plan = await planRawSpill(settings, artifactIn(session, "1"));
 
 		expect(plan.kind).toBe("off");
-		expect(fs.existsSync(path.join(session, "raw"))).toBe(false);
+		expect(await pathExists(path.join(session, "raw"))).toBe(false);
 	});
 
 	it("does nothing for a run without an artifact", async () => {
@@ -69,7 +78,7 @@ describe("raw spill plan", () => {
 		const plan = await planRawSpill(Settings.isolated({}), artifactIn(session, "../escape"));
 
 		expect(plan.kind).toBe("error");
-		expect(fs.existsSync(path.join(session, "raw"))).toBe(false);
+		expect(await pathExists(path.join(session, "raw"))).toBe(false);
 	});
 
 	it("caps one file at rawSpill.fileMaxBytes", async () => {
@@ -85,7 +94,7 @@ describe("raw spill plan", () => {
 
 	it("gives the next file only what is left of the session budget", async () => {
 		const session = path.join(tempDir, "session");
-		writeRawFile(path.join(session, "raw"), "1.bin", 900);
+		await writeRawFile(path.join(session, "raw"), "1.bin", 900);
 
 		const plan = await planRawSpill(
 			Settings.isolated({ "rawSpill.sessionMaxBytes": 1000 }),
@@ -98,18 +107,18 @@ describe("raw spill plan", () => {
 
 	it("reports quota, and writes no file, once the session budget is used up", async () => {
 		const session = path.join(tempDir, "session");
-		writeRawFile(path.join(session, "raw"), "1.bin", 900);
+		await writeRawFile(path.join(session, "raw"), "1.bin", 900);
 
 		const plan = await planRawSpill(Settings.isolated({ "rawSpill.sessionMaxBytes": 900 }), artifactIn(session, "2"));
 
 		expect(plan.kind).toBe("quota");
 		expect(rawSpillDetails(plan, undefined)).toEqual({ skipped: "quota" });
-		expect(fs.existsSync(path.join(session, "raw", "2.bin"))).toBe(false);
+		expect(await Bun.file(path.join(session, "raw", "2.bin")).exists()).toBe(false);
 	});
 
 	it("counts the raw files of every session under totalRoot against rawSpill.totalMaxBytes", async () => {
 		const root = path.join(tempDir, "root");
-		writeRawFile(path.join(root, "projectA", "sessionA", "raw"), "1.bin", 800);
+		await writeRawFile(path.join(root, "projectA", "sessionA", "raw"), "1.bin", 800);
 		const session = path.join(root, "projectB", "sessionB");
 
 		const plan = await planRawSpill(
@@ -151,12 +160,12 @@ describe("raw spill plan", () => {
 			"rawSpill.totalRoot": root,
 		});
 		const sessionA = path.join(root, "sessA");
-		writeRawFile(path.join(sessionA, "raw"), "0.bin", 100);
+		await writeRawFile(path.join(sessionA, "raw"), "0.bin", 100);
 		const planA = await planRawSpill(settings, artifactIn(sessionA, "0"));
 		if (planA.kind !== "spill") throw new Error(`expected a spill plan, got ${planA.kind}`);
 
 		// The run kept writing the file, from 100 to 150 bytes; its report carries the final size.
-		writeRawFile(path.join(sessionA, "raw"), "0.bin", 150);
+		await writeRawFile(path.join(sessionA, "raw"), "0.bin", 150);
 		noteRawSpillWritten(planA, {
 			path: planA.options.path,
 			bytes: 150,
@@ -191,7 +200,7 @@ describe("raw spill plan", () => {
 		const first = await planRawSpill(settings, artifactIn(session, "1"));
 		if (first.kind !== "spill") throw new Error(`expected a spill plan, got ${first.kind}`);
 		// The first run has written 400 of its 800 bytes; its budget hold already covers the whole file.
-		writeRawFile(path.join(session, "raw"), "1.bin", 400);
+		await writeRawFile(path.join(session, "raw"), "1.bin", 400);
 
 		const second = await planRawSpill(settings, artifactIn(session, "2"));
 
@@ -218,8 +227,7 @@ describe("raw spill plan", () => {
 
 	it("reports an error, not a quota, when the raw directory cannot be created", async () => {
 		const session = path.join(tempDir, "session");
-		fs.mkdirSync(session, { recursive: true });
-		fs.writeFileSync(path.join(session, "raw"), "not a directory");
+		await Bun.write(path.join(session, "raw"), "not a directory");
 
 		const plan = await planRawSpill(Settings.isolated({}), artifactIn(session, "1"));
 
@@ -231,12 +239,12 @@ describe("raw spill plan", () => {
 describe("RawSpillCapture", () => {
 	let tempDir: string;
 
-	beforeEach(() => {
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-capture-"));
+	beforeEach(async () => {
+		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "raw-spill-capture-"));
 	});
 
-	afterEach(() => {
-		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	afterEach(async () => {
+		if (tempDir) await removeWithRetries(tempDir);
 	});
 
 	it("does not resolve the artifact when spilling is off", async () => {
@@ -369,12 +377,12 @@ describe("RawSpillWriter partial writes", () => {
 describe("raw spill total scan", () => {
 	let tempDir: string;
 
-	beforeEach(() => {
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-total-"));
+	beforeEach(async () => {
+		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "raw-spill-total-"));
 	});
 
-	afterEach(() => {
-		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	afterEach(async () => {
+		if (tempDir) await removeWithRetries(tempDir);
 	});
 
 	it("does not plan past the total cap when a spill finishes while the total is being scanned", async () => {
@@ -389,7 +397,7 @@ describe("raw spill total scan", () => {
 		if (planA.kind !== "spill") throw new Error(`expected a spill, got ${planA.kind}`);
 		const fileA = planA.options.path;
 		// A's raw file exists and is still empty when the scan reads it.
-		fs.writeFileSync(fileA, Buffer.alloc(0));
+		await Bun.write(fileA, Buffer.alloc(0));
 
 		const realLstat = fs.promises.lstat.bind(fs.promises);
 		let finished = false;
@@ -399,7 +407,7 @@ describe("raw spill total scan", () => {
 				// A finishes after the scan read its size: the bytes land on disk and A's budget hold is released.
 				finished = true;
 				const bytes = Buffer.alloc(600, 0x61);
-				fs.writeFileSync(fileA, bytes);
+				await Bun.write(fileA, bytes);
 				noteRawSpillWritten(planA, {
 					path: fileA,
 					bytes: bytes.length,
@@ -428,12 +436,12 @@ describe("raw spill total scan", () => {
 describe("raw spill session scan", () => {
 	let tempDir: string;
 
-	beforeEach(() => {
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-session-"));
+	beforeEach(async () => {
+		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "raw-spill-session-"));
 	});
 
-	afterEach(() => {
-		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	afterEach(async () => {
+		if (tempDir) await removeWithRetries(tempDir);
 	});
 
 	// Plan A's file is empty when the session scan reads it. A then finishes with 1000 bytes and its hold is
@@ -442,7 +450,7 @@ describe("raw spill session scan", () => {
 		const planA = await planRawSpill(settings, { path: path.join(sessionDir, "bash-1.txt"), id: "1" });
 		if (planA.kind !== "spill") throw new Error(`expected a spill, got ${planA.kind}`);
 		const fileA = planA.options.path;
-		fs.writeFileSync(fileA, Buffer.alloc(0));
+		await Bun.write(fileA, Buffer.alloc(0));
 
 		const realLstat = fs.promises.lstat.bind(fs.promises);
 		let finished = false;
@@ -451,7 +459,7 @@ describe("raw spill session scan", () => {
 			if (!finished && String(file) === fileA) {
 				finished = true;
 				const bytes = Buffer.alloc(1000, 0x61);
-				fs.writeFileSync(fileA, bytes);
+				await Bun.write(fileA, bytes);
 				noteRawSpillWritten(planA, {
 					path: fileA,
 					bytes: bytes.length,

@@ -9,7 +9,7 @@ import { type BashResult, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bas
 import type { BashRawSpillReport } from "@oh-my-pi/pi-coding-agent/xsec/raw-spill";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const MIB = 1024 * 1024;
 const RAW_CAP = 256 * MIB;
@@ -46,11 +46,9 @@ describe("bash raw spill", () => {
 		await Settings.init({ inMemory: true, cwd: tempDir });
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		resetSettingsForTest();
-		if (fs.existsSync(tempDir)) {
-			removeSyncWithRetries(tempDir);
-		}
+		if (tempDir) await removeWithRetries(tempDir);
 	});
 
 	// Runs a command with a raw spill and collects every report it delivers.
@@ -274,16 +272,16 @@ describe("bash raw spill budget on the agent bash tool", () => {
 	let manager: AsyncJobManager;
 	let counter: number;
 
-	beforeEach(() => {
-		cwd = fs.mkdtempSync(path.join(os.tmpdir(), "bash-raw-budget-"));
-		fs.mkdirSync(path.join(cwd, "artifacts"));
+	beforeEach(async () => {
+		cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), "bash-raw-budget-"));
+		await fs.promises.mkdir(path.join(cwd, "artifacts"));
 		manager = new AsyncJobManager({});
 		counter = 0;
 	});
 
 	afterEach(async () => {
 		await manager.dispose();
-		removeSyncWithRetries(cwd);
+		await removeWithRetries(cwd);
 	});
 
 	function bashTool(options: { asyncJobs?: boolean } = {}): BashTool {
@@ -356,12 +354,10 @@ describe("bash raw spill on the user shell PTY", () => {
 		});
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		vi.restoreAllMocks();
 		resetSettingsForTest();
-		if (fs.existsSync(tempDir)) {
-			removeSyncWithRetries(tempDir);
-		}
+		if (tempDir) await removeWithRetries(tempDir);
 	});
 
 	it("writes the PTY stream of a user shell run to its raw file and reports the sha256", async () => {

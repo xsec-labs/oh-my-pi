@@ -30,6 +30,8 @@ import {
 import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
+import type { BashRawSpillOptions, BashRawSpillReport } from "../xsec/raw-spill";
+import { RawSpillWriter, reportRawSpillWhenSettled, settleSpilledRun, waitForRawSpillSettle } from "../xsec/raw-spill";
 import { loadDirenvEnv } from "./direnv";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 
@@ -40,23 +42,6 @@ import {
 	cfgShellPath,
 	type ShellMinimizerSettings,
 } from "./settings";
-
-/** Where the command's raw output bytes go: a new file, created with mode 0600. */
-export interface BashRawSpillOptions {
-	path: string;
-	/** Bytes kept; output past this is dropped and the report says so. */
-	maxBytes: number;
-}
-
-/** What the raw output file holds once the run has ended. */
-export interface BashRawSpillReport {
-	path: string;
-	bytes: number;
-	sha256: string;
-	truncated: boolean;
-	complete: boolean;
-	error?: string | null;
-}
 
 export interface BashExecutorOptions {
 	cwd?: string;
@@ -136,7 +121,7 @@ export interface BashExecutorOptions {
 	 * when `rawSpill` was given. A timeout or abort returns before the native run
 	 * settles, so the callback may run after `executeBash` has returned.
 	 */
-	onRawSpill?: (report: BashRawSpillReport) => void;
+	onRawSpill?: (report: BashRawSpillReport, late?: boolean) => void;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -669,9 +654,13 @@ async function executeUserShellPty(run: {
 	sink: OutputSink;
 	graphics: TerminalGraphicsDecoder;
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
+	rawSpill?: BashRawSpillOptions;
+	onRawSpill?: (report: BashRawSpillReport, late?: boolean) => void;
 }): Promise<BashResult> {
 	const session = new PtySession();
-	const result = await session.startArgv(
+	// The spill takes the decoded PTY stream, before graphics extraction and sanitizing.
+	const spill = run.rawSpill ? new RawSpillWriter(run.rawSpill) : undefined;
+	const started = session.startArgv(
 		{
 			application: run.shell,
 			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
@@ -685,6 +674,7 @@ async function executeUserShellPty(run: {
 		(err, chunk) => {
 			if (err || !chunk) return;
 			run.pty.onChunk(chunk);
+			spill?.write(chunk);
 			// Preserve raw bytes for the terminal display, but extract graphics
 			// before the transcript sink sanitizes or truncates the clean text.
 			const clean = run.graphics.push(chunk);
@@ -701,6 +691,7 @@ async function executeUserShellPty(run: {
 			});
 		},
 	);
+	const result = await settleSpilledRun(spill, run.onRawSpill, started);
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,
@@ -847,6 +838,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				sink,
 				graphics,
 				dump,
+				rawSpill: options?.rawSpill,
+				onRawSpill: options?.onRawSpill,
 			});
 		} finally {
 			await sink.dispose();
@@ -941,6 +934,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
+		const nativeSpill = options?.useUserShell === true ? undefined : options?.rawSpill;
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
@@ -951,7 +945,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				filesystem: options?.filesystem,
 				streams: options?.streams,
 				trace: runTrace,
-				rawSpill: options?.rawSpill,
+				rawSpill: nativeSpill,
 			},
 			(err, chunk) => {
 				if (!err) {
@@ -959,13 +953,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				}
 			},
 		);
-		// The native run can settle after a timeout or abort has already returned; the raw file is reported then.
-		void runPromise.then(
-			result => {
-				if (result.rawSpill) options?.onRawSpill?.(result.rawSpill);
-			},
-			() => undefined,
-		);
+		let returned = false;
+		reportRawSpillWhenSettled(runPromise, options?.onRawSpill, () => returned);
 		options?.onStart?.(() => executionShell.pids());
 
 		const winner = await Promise.race<
@@ -987,6 +976,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			if (winner.kind === "abort") {
 				trackAbortedShell(options?.sessionKey, runPromise, cleanupPromise);
 			}
+			await waitForRawSpillSettle(runPromise, nativeSpill);
 			let notice = "Command cancelled";
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
 				const seconds = Math.round(deadlineTimeoutMs / 1000);
@@ -998,12 +988,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					? `Command timed out after ${seconds} seconds; the shell backend did not respond, so any output above may be incomplete`
 					: `Command timed out after ${seconds} seconds`;
 			}
+			const traceFields = settleTrace();
+			const cancelledOutput = await dump(notice);
+			// From here the result is final: a report that settles later is late and dropped (see reportRawSpillWhenSettled).
+			returned = true;
 			return {
 				exitCode: undefined,
 				cancelled: true,
 				...(winner.kind === "timeout" ? { timedOut: true } : {}),
-				...settleTrace(),
-				...(await dump(notice)),
+				...traceFields,
+				...cancelledOutput,
 			};
 		}
 		if (timeoutTimer) {

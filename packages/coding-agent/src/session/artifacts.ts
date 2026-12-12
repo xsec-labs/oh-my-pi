@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
+import { highestRawSpillId } from "../xsec/raw-spill";
 
 /**
  * Sanitize a tool name for safe use as the middle segment of the artifact
@@ -155,7 +156,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 				// A missing source artifacts dir reserves nothing.
 			}
 		}
-		let maxId = -1;
+		let maxId = await highestRawSpillId(this.#dir);
 		for (const file of files) {
 			// Files are named: {id}.{toolType}.log
 			const match = file.match(/^(\d+)\..*\.log$/);

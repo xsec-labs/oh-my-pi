@@ -70,3 +70,38 @@ export const cfgToolCallLoopGuardHardLimit = register({
 	type: "number",
 	default: 3,
 });
+
+/**
+ * Raw output spill (`./raw-spill.ts`): the bytes a command wrote are kept on disk before any sanitizing.
+ * `enabled` turns it off for every run. The three caps are bytes: one file, one session's `raw/` directory,
+ * and every `raw/` directory under `totalRoot` (Desktop passes its sessions root; empty means this session only).
+ */
+export const cfgRawSpillEnabled = register({
+	id: "rawSpill.enabled",
+	type: "boolean",
+	default: true,
+});
+
+export const cfgRawSpillFileMaxBytes = register({
+	id: "rawSpill.fileMaxBytes",
+	type: "number",
+	default: 256 * 1024 * 1024,
+});
+
+export const cfgRawSpillSessionMaxBytes = register({
+	id: "rawSpill.sessionMaxBytes",
+	type: "number",
+	default: 2 * 1024 * 1024 * 1024,
+});
+
+export const cfgRawSpillTotalMaxBytes = register({
+	id: "rawSpill.totalMaxBytes",
+	type: "number",
+	default: 20 * 1024 * 1024 * 1024,
+});
+
+export const cfgRawSpillTotalRoot = register({
+	id: "rawSpill.totalRoot",
+	type: "string",
+	default: "",
+});

@@ -12,6 +12,7 @@ import {
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
+import { RawSpillCapture, userShellSpillArtifact } from "../xsec/raw-spill";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -128,8 +129,14 @@ export class BashRunner {
 			const abortController = new AbortController();
 			this.#abortControllers.add(abortController);
 			let result: BashResult;
+			const raw = new RawSpillCapture();
 			try {
+				await raw.plan(
+					this.#host.settings,
+					options?.pty === undefined ? undefined : () => userShellSpillArtifact(target),
+				);
 				result = await executeBashCommand(command, {
+					...raw.executeOptions,
 					onChunk,
 					signal: abortController.signal,
 					sessionKey: target.sessionId,
@@ -145,6 +152,7 @@ export class BashRunner {
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
+				raw.release();
 			}
 			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;

@@ -98,6 +98,19 @@ export interface BashToolDetails {
 	cdSeparator?: ";";
 	/** What the session's Spotlight shaping did to the output. */
 	spotlight?: SpotlightDetails;
+	/**
+	 * Where the command's raw output bytes were kept (`coding-agent/src/xsec/raw-spill.ts`). `skipped` means no
+	 * file was written; `path`, `bytes` and `sha256` are set only when one was.
+	 */
+	rawSpill?: {
+		path?: string;
+		bytes?: number;
+		sha256?: string;
+		complete?: boolean;
+		truncated?: boolean;
+		skipped?: "quota" | "error";
+		error?: string;
+	};
 	/** Live ACP update only; completed results refer to released terminals. */
 	terminalId?: string;
 	service?: {

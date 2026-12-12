@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,7 +16,7 @@ import {
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 function sha256(bytes: Uint8Array): string {
-	return crypto.createHash("sha256").update(bytes).digest("hex");
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
 describe("raw spill plan", () => {
@@ -337,6 +336,74 @@ describe("raw spill total scan", () => {
 			clock.mockRestore();
 			spy.mockRestore();
 		}
+	});
+});
+
+describe("raw spill session scan", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-spill-session-"));
+	});
+
+	afterEach(() => {
+		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	// Plan A's file is empty when the session scan reads it. A then finishes with 1000 bytes and its hold is
+	// released, all inside that read. Returns the plan made for B, which is planned right after.
+	async function planBWhileAFinishesDuringTheScan(settings: Settings, sessionDir: string) {
+		const planA = await planRawSpill(settings, { path: path.join(sessionDir, "bash-1.txt"), id: "1" });
+		if (planA.kind !== "spill") throw new Error(`expected a spill, got ${planA.kind}`);
+		const fileA = planA.options.path;
+		fs.writeFileSync(fileA, Buffer.alloc(0));
+
+		const realLstat = fs.promises.lstat.bind(fs.promises);
+		let finished = false;
+		const spy = vi.spyOn(fs.promises, "lstat").mockImplementation((async (file: fs.PathLike) => {
+			const stats = await realLstat(file);
+			if (!finished && String(file) === fileA) {
+				finished = true;
+				const bytes = Buffer.alloc(1000, 0x61);
+				fs.writeFileSync(fileA, bytes);
+				noteRawSpillWritten(planA, {
+					path: fileA,
+					bytes: bytes.length,
+					sha256: sha256(bytes),
+					truncated: false,
+					complete: true,
+				});
+				releaseRawSpill(planA);
+			}
+			return stats;
+		}) as unknown as typeof fs.promises.lstat);
+		try {
+			return await planRawSpill(settings, { path: path.join(sessionDir, "bash-2.txt"), id: "2" });
+		} finally {
+			spy.mockRestore();
+		}
+	}
+
+	it("does not plan past the session cap when a spill finishes during the session scan", async () => {
+		const settings = Settings.isolated({ "rawSpill.fileMaxBytes": 1000, "rawSpill.sessionMaxBytes": 1000 });
+
+		const planB = await planBWhileAFinishesDuringTheScan(settings, path.join(tempDir, "session"));
+
+		expect(planB.kind).toBe("quota");
+	});
+
+	it("does not plan past the session cap under a total root when a spill finishes during the session scan", async () => {
+		const root = path.join(tempDir, "sessions");
+		const settings = Settings.isolated({
+			"rawSpill.fileMaxBytes": 1000,
+			"rawSpill.sessionMaxBytes": 1000,
+			"rawSpill.totalMaxBytes": 100_000,
+			"rawSpill.totalRoot": root,
+		});
+
+		const planB = await planBWhileAFinishesDuringTheScan(settings, path.join(root, "project", "session"));
+
+		expect(planB.kind).toBe("quota");
 	});
 });
 

@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,7 +15,7 @@ const MIB = 1024 * 1024;
 const RAW_CAP = 256 * MIB;
 
 function sha256(bytes: Uint8Array): string {
-	return crypto.createHash("sha256").update(bytes).digest("hex");
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
 // Deterministic bytes so every run compares the same sample.

@@ -36,8 +36,8 @@ const TOTAL_SCAN_CACHE_MS = 10_000;
 const TOTAL_SCAN_DEPTH = 8;
 
 /**
- * How many scans of the total under `rawSpill.totalRoot` are tried while spills finish during them. A total that
- * still moves after this many scans is not trusted, and the run does not spill.
+ * How many times a plan reads its usage (its raw dir, and the total under `rawSpill.totalRoot`) while spills finish
+ * during the reads. Usage that still moves after this many reads is not trusted, and the run does not spill.
  */
 const TOTAL_SCAN_ATTEMPTS = 3;
 
@@ -100,8 +100,21 @@ interface TotalScan {
 
 const totalScans = new Map<string, TotalScan>();
 
-/** Counts the spills finished under each root. A scan that overlaps a finished spill is used once, not cached. */
+/**
+ * Counts the spills that finished under each root (noted or released). A total read that overlaps one may have seen a
+ * file partly written: it is not cached (see {@link cachedTotalUsage}), and the plan that uses it reads again.
+ */
 const totalEpochs = new Map<string, number>();
+
+/**
+ * Counts the holds released in each session raw dir. A release moves a spill's bytes from its hold to the disk scan,
+ * so a session read that overlaps one is repeated by {@link planRawSpill}.
+ */
+const sessionEpochs = new Map<string, number>();
+
+function bumpEpoch(epochs: Map<string, number>, key: string): void {
+	epochs.set(key, (epochs.get(key) ?? 0) + 1);
+}
 
 /**
  * Bytes that running spills may still write, by session raw dir and by total root (or raw dir when
@@ -110,7 +123,7 @@ const totalEpochs = new Map<string, number>();
  */
 const heldBySession = new Map<string, number>();
 const heldByTotal = new Map<string, number>();
-const holds = new WeakMap<RawSpillPlan, { sessionKey: string; totalKey: string; bytes: number }>();
+const holds = new WeakMap<RawSpillPlan, { sessionKey: string; totalKey: string; root: string; bytes: number }>();
 
 function addHold(held: Map<string, number>, key: string, bytes: number): void {
 	held.set(key, (held.get(key) ?? 0) + bytes);
@@ -129,6 +142,10 @@ export function releaseRawSpill(plan: RawSpillPlan): void {
 	holds.delete(plan);
 	dropHold(heldBySession, hold.sessionKey, hold.bytes);
 	dropHold(heldByTotal, hold.totalKey, hold.bytes);
+	// The bytes move from the hold to the disk scan now: a usage read that began before this may have seen the
+	// file partly written.
+	bumpEpoch(sessionEpochs, hold.sessionKey);
+	if (hold.root) bumpEpoch(totalEpochs, hold.root);
 }
 
 /** Whether a path inside an artifacts directory belongs to the raw files (kept out of session exports). */
@@ -150,15 +167,30 @@ export async function planRawSpill(settings: Settings, artifact: RawSpillArtifac
 	}
 
 	const root = cfgRawSpillTotalRoot.get(settings);
-	const sessionUsed = await sumSpilledFiles(rawDir);
-	const totalUsed = root ? await cachedTotalUsage(root) : sessionUsed;
-	if (totalUsed === undefined) {
-		return { kind: "error", error: "rawSpill total usage kept changing during its scan; raw output not kept" };
-	}
-	// The holds are read and this plan's hold is taken below with no await in between, so a plan
-	// that is planned in parallel either sees this hold or was planned before it.
 	const sessionKey = rawDir;
 	const totalKey = root || rawDir;
+	let usage: { sessionUsed: number; totalUsed: number } | undefined;
+	for (let attempt = 0; attempt < TOTAL_SCAN_ATTEMPTS && !usage; attempt++) {
+		const sessionEpoch = sessionEpochs.get(sessionKey) ?? 0;
+		const totalEpoch = root ? (totalEpochs.get(root) ?? 0) : 0;
+		const sessionUsed = await sumSpilledFiles(rawDir);
+		const totalUsed = root ? await cachedTotalUsage(root) : sessionUsed;
+		if (totalUsed === undefined) break;
+		// Checked with no await before the hold below: a spill that finished during the reads has bumped an epoch,
+		// so its partly written size is not budgeted from.
+		if (
+			(sessionEpochs.get(sessionKey) ?? 0) === sessionEpoch &&
+			(root ? (totalEpochs.get(root) ?? 0) : 0) === totalEpoch
+		) {
+			usage = { sessionUsed, totalUsed };
+		}
+	}
+	if (!usage) {
+		return { kind: "error", error: "rawSpill usage kept changing during its scan; raw output not kept" };
+	}
+	const { sessionUsed, totalUsed } = usage;
+	// The holds are read and this plan's hold is taken below with no await in between, so a plan
+	// that is planned in parallel either sees this hold or was planned before it.
 	const budget = Math.min(
 		cfgRawSpillFileMaxBytes.get(settings),
 		cfgRawSpillSessionMaxBytes.get(settings) - sessionUsed - (heldBySession.get(sessionKey) ?? 0),
@@ -174,7 +206,7 @@ export async function planRawSpill(settings: Settings, artifact: RawSpillArtifac
 	};
 	addHold(heldBySession, sessionKey, budget);
 	addHold(heldByTotal, totalKey, budget);
-	holds.set(plan, { sessionKey, totalKey, bytes: budget });
+	holds.set(plan, { sessionKey, totalKey, root, bytes: budget });
 	return plan;
 }
 
@@ -209,7 +241,7 @@ export function rawSpillDetails(
  */
 export function noteRawSpillWritten(plan: RawSpillPlan, report: BashRawSpillReport | undefined): void {
 	if (plan.kind !== "spill" || !report || !plan.root) return;
-	totalEpochs.set(plan.root, (totalEpochs.get(plan.root) ?? 0) + 1);
+	bumpEpoch(totalEpochs, plan.root);
 	const scan = totalScans.get(plan.root);
 	if (!scan) return;
 	const file = path.resolve(report.path);

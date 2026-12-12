@@ -12,11 +12,19 @@ import {
 	RawSpillWriter,
 	rawSpillDetails,
 	releaseRawSpill,
+	reportRawSpillWhenSettled,
 } from "@oh-my-pi/pi-coding-agent/xsec/raw-spill";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 function sha256(bytes: Uint8Array): string {
 	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+// The discard of a late report runs in the background, so a test waits for the file to go.
+async function waitUntilGone(file: string): Promise<void> {
+	for (let attempt = 0; attempt < 200 && (await Bun.file(file).exists()); attempt++) {
+		await Bun.sleep(5);
+	}
 }
 
 describe("raw spill plan", () => {
@@ -177,6 +185,20 @@ describe("raw spill plan", () => {
 		expect(budgets.sort((a, b) => a - b)).toEqual([200, 800]);
 	});
 
+	it("counts the bytes a running spill has already written once, not again on top of its budget hold", async () => {
+		const session = path.join(tempDir, "session");
+		const settings = Settings.isolated({ "rawSpill.fileMaxBytes": 800, "rawSpill.sessionMaxBytes": 1000 });
+		const first = await planRawSpill(settings, artifactIn(session, "1"));
+		if (first.kind !== "spill") throw new Error(`expected a spill plan, got ${first.kind}`);
+		// The first run has written 400 of its 800 bytes; its budget hold already covers the whole file.
+		writeRawFile(path.join(session, "raw"), "1.bin", 400);
+
+		const second = await planRawSpill(settings, artifactIn(session, "2"));
+
+		// 1000 minus the 800 the first run holds leaves 200; the 400 written bytes are part of that hold, not extra.
+		expect(second).toMatchObject({ kind: "spill", options: { maxBytes: 200 } });
+	});
+
 	it("gives a finished run's budget back once, and a second release does not give it back again", async () => {
 		const session = path.join(tempDir, "session");
 		const settings = Settings.isolated({ "rawSpill.fileMaxBytes": 800, "rawSpill.sessionMaxBytes": 1000 });
@@ -236,6 +258,70 @@ describe("RawSpillCapture", () => {
 
 		expect(capture.executeOptions.rawSpill).toBeUndefined();
 		expect(capture.details()).toEqual({ skipped: "error", error: "no session" });
+	});
+
+	// Plans run 1's spill and writes its 300 bytes, as the run would before it settles.
+	async function planWithFile(settings: Settings, session: string) {
+		const capture = new RawSpillCapture();
+		await capture.plan(settings, { path: path.join(session, "bash-1.txt"), id: "1" });
+		const file = capture.executeOptions.rawSpill?.path;
+		if (!file) throw new Error("expected a spill plan");
+		const bytes = Buffer.alloc(300, 0x61);
+		await Bun.write(file, bytes);
+		const report: BashRawSpillReport = {
+			path: file,
+			bytes: bytes.length,
+			sha256: sha256(bytes),
+			truncated: false,
+			complete: true,
+			error: null,
+		};
+		return { capture, file, report };
+	}
+
+	it("keeps the file and the details of a run that settles before its result goes out", async () => {
+		const settings = Settings.isolated({ "rawSpill.fileMaxBytes": 800, "rawSpill.sessionMaxBytes": 500 });
+		const session = path.join(tempDir, "session");
+		const { capture, file, report } = await planWithFile(settings, session);
+
+		const run = Promise.withResolvers<{ rawSpill?: BashRawSpillReport }>();
+		reportRawSpillWhenSettled(run.promise, capture.executeOptions.onRawSpill, () => false);
+		run.resolve({ rawSpill: report });
+		await run.promise;
+		capture.release();
+
+		expect(capture.details()).toEqual({
+			path: file,
+			bytes: 300,
+			sha256: report.sha256,
+			complete: true,
+			truncated: false,
+		});
+		expect(await Bun.file(file).exists()).toBe(true);
+		// The 300 kept bytes stay on disk, so the next run gets what is left of the session budget.
+		const next = new RawSpillCapture();
+		await next.plan(settings, { path: path.join(session, "bash-2.txt"), id: "2" });
+		expect(next.executeOptions.rawSpill).toMatchObject({ maxBytes: 200 });
+	});
+
+	it("drops the file and the budget of a run that settles after its result went out", async () => {
+		const settings = Settings.isolated({ "rawSpill.fileMaxBytes": 800, "rawSpill.sessionMaxBytes": 500 });
+		const session = path.join(tempDir, "session");
+		const { capture, file, report } = await planWithFile(settings, session);
+
+		const run = Promise.withResolvers<{ rawSpill?: BashRawSpillReport }>();
+		reportRawSpillWhenSettled(run.promise, capture.executeOptions.onRawSpill, () => true);
+		run.resolve({ rawSpill: report });
+		await run.promise;
+		await waitUntilGone(file);
+		capture.release();
+
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(capture.details()).toBeUndefined();
+		// If the file were kept, its 300 bytes would leave the next run only 200.
+		const next = new RawSpillCapture();
+		await next.plan(settings, { path: path.join(session, "bash-2.txt"), id: "2" });
+		expect(next.executeOptions.rawSpill).toMatchObject({ maxBytes: 500 });
 	});
 });
 

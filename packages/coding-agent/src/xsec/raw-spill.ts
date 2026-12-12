@@ -102,7 +102,7 @@ const totalScans = new Map<string, TotalScan>();
 
 /**
  * Counts the spills that finished under each root (noted or released). A total read that overlaps one may have seen a
- * file partly written: it is not cached (see {@link cachedTotalUsage}), and the plan that uses it reads again.
+ * file partly written: it is not cached (see {@link cachedTotalScan}), and the plan that uses it reads again.
  */
 const totalEpochs = new Map<string, number>();
 
@@ -119,11 +119,17 @@ function bumpEpoch(epochs: Map<string, number>, key: string): void {
 /**
  * Bytes that running spills may still write, by session raw dir and by total root (or raw dir when
  * no root is set). A plan takes its full budget here until {@link releaseRawSpill}, so runs planned
- * in parallel cannot overshoot the caps together; the bytes already on disk are counted separately.
+ * in parallel cannot overshoot the caps together. A running file's bytes are covered by its full hold,
+ * so the disk scans leave them out ({@link runningBytesIn}); counting them as well would count them twice.
  */
 const heldBySession = new Map<string, number>();
 const heldByTotal = new Map<string, number>();
-const holds = new WeakMap<RawSpillPlan, { sessionKey: string; totalKey: string; root: string; bytes: number }>();
+/** The raw files of running spills, by resolved path, with how many holds each has. */
+const runningFiles = new Map<string, number>();
+const holds = new WeakMap<
+	RawSpillPlan,
+	{ sessionKey: string; totalKey: string; root: string; bytes: number; file: string }
+>();
 
 function addHold(held: Map<string, number>, key: string, bytes: number): void {
 	held.set(key, (held.get(key) ?? 0) + bytes);
@@ -142,6 +148,7 @@ export function releaseRawSpill(plan: RawSpillPlan): void {
 	holds.delete(plan);
 	dropHold(heldBySession, hold.sessionKey, hold.bytes);
 	dropHold(heldByTotal, hold.totalKey, hold.bytes);
+	dropHold(runningFiles, hold.file, 1);
 	// The bytes move from the hold to the disk scan now: a usage read that began before this may have seen the
 	// file partly written.
 	bumpEpoch(sessionEpochs, hold.sessionKey);
@@ -173,9 +180,12 @@ export async function planRawSpill(settings: Settings, artifact: RawSpillArtifac
 	for (let attempt = 0; attempt < TOTAL_SCAN_ATTEMPTS && !usage; attempt++) {
 		const sessionEpoch = sessionEpochs.get(sessionKey) ?? 0;
 		const totalEpoch = root ? (totalEpochs.get(root) ?? 0) : 0;
-		const sessionUsed = await sumSpilledFiles(rawDir);
-		const totalUsed = root ? await cachedTotalUsage(root) : sessionUsed;
-		if (totalUsed === undefined) break;
+		// A running spill's bytes are in its full hold, so the scans leave them out (see runningBytesIn).
+		const sessionSizes = new Map<string, number>();
+		const sessionUsed = (await sumSpilledFiles(rawDir, sessionSizes)) - runningBytesIn(sessionSizes);
+		const totalScan = root ? await cachedTotalScan(root) : undefined;
+		if (root && !totalScan) break;
+		const totalUsed = totalScan ? totalScan.bytes - runningBytesIn(totalScan.sizes) : sessionUsed;
 		// Checked with no await before the hold below: a spill that finished during the reads has bumped an epoch,
 		// so its partly written size is not budgeted from.
 		if (
@@ -199,14 +209,17 @@ export async function planRawSpill(settings: Settings, artifact: RawSpillArtifac
 	if (!Number.isSafeInteger(budget)) return { kind: "error", error: "rawSpill cap is not an integer" };
 	if (budget <= 0) return { kind: "quota" };
 
+	const spillPath = path.join(rawDir, `${artifact.id}.bin`);
 	const plan: RawSpillPlan = {
 		kind: "spill",
-		options: { path: path.join(rawDir, `${artifact.id}.bin`), maxBytes: budget },
+		options: { path: spillPath, maxBytes: budget },
 		root,
 	};
 	addHold(heldBySession, sessionKey, budget);
 	addHold(heldByTotal, totalKey, budget);
-	holds.set(plan, { sessionKey, totalKey, root, bytes: budget });
+	const file = path.resolve(spillPath);
+	addHold(runningFiles, file, 1);
+	holds.set(plan, { sessionKey, totalKey, root, bytes: budget, file });
 	return plan;
 }
 
@@ -247,6 +260,23 @@ export function noteRawSpillWritten(plan: RawSpillPlan, report: BashRawSpillRepo
 	const file = path.resolve(report.path);
 	scan.bytes += report.bytes - (scan.sizes.get(file) ?? 0);
 	scan.sizes.set(file, report.bytes);
+}
+
+/**
+ * Removes the file of a run that settled after its tool call had returned. The result went out without it, so
+ * nothing refers to it: it is deleted, and the budget never counts it.
+ */
+async function discardLateRawSpill(plan: RawSpillPlan, report: BashRawSpillReport): Promise<void> {
+	if (plan.kind !== "spill") return;
+	const file = path.resolve(report.path);
+	await fs.promises.rm(file, { force: true }).catch(() => undefined);
+	bumpEpoch(sessionEpochs, path.dirname(plan.options.path));
+	if (!plan.root) return;
+	bumpEpoch(totalEpochs, plan.root);
+	const scan = totalScans.get(plan.root);
+	if (!scan) return;
+	scan.bytes -= scan.sizes.get(file) ?? 0;
+	scan.sizes.delete(file);
 }
 
 /**
@@ -354,12 +384,16 @@ export class RawSpillCapture {
 	/** The run options that carry the spill. Read them after {@link RawSpillCapture.plan}. */
 	get executeOptions(): {
 		rawSpill: BashRawSpillOptions | undefined;
-		onRawSpill: (report: BashRawSpillReport) => void;
+		onRawSpill: (report: BashRawSpillReport, late?: boolean) => void;
 	} {
 		const plan = this.#plan;
 		return {
 			rawSpill: plan.kind === "spill" ? plan.options : undefined,
-			onRawSpill: report => {
+			onRawSpill: (report, late) => {
+				if (late) {
+					void discardLateRawSpill(plan, report);
+					return;
+				}
 				this.#report = report;
 				noteRawSpillWritten(plan, report);
 			},
@@ -400,15 +434,17 @@ export async function settleSpilledRun<T extends { timedOut?: boolean; cancelled
 
 /**
  * Reports a native run's raw file when the run settles. After a timeout or abort the caller may already have
- * returned, so the report can arrive after the result.
+ * returned, so the report can arrive after the result: `late` says so, and the caller then drops the file
+ * (see {@link discardLateRawSpill}).
  */
 export function reportRawSpillWhenSettled(
 	run: Promise<{ rawSpill?: BashRawSpillReport }>,
-	onRawSpill: ((report: BashRawSpillReport) => void) | undefined,
+	onRawSpill: ((report: BashRawSpillReport, late?: boolean) => void) | undefined,
+	isReturned: () => boolean,
 ): void {
 	void run.then(
 		result => {
-			if (result.rawSpill) onRawSpill?.(result.rawSpill);
+			if (result.rawSpill) onRawSpill?.(result.rawSpill, isReturned());
 		},
 		() => undefined,
 	);
@@ -460,10 +496,10 @@ export async function highestRawSpillId(artifactsDir: string): Promise<number> {
 	return max;
 }
 
-async function cachedTotalUsage(root: string): Promise<number | undefined> {
+async function cachedTotalScan(root: string): Promise<TotalScan | undefined> {
 	const now = Date.now();
 	const scan = totalScans.get(root);
-	if (scan && now - scan.at < TOTAL_SCAN_CACHE_MS) return scan.bytes;
+	if (scan && now - scan.at < TOTAL_SCAN_CACHE_MS) return scan;
 	for (let attempt = 0; attempt < TOTAL_SCAN_ATTEMPTS; attempt++) {
 		const epoch = totalEpochs.get(root) ?? 0;
 		const sizes = new Map<string, number>();
@@ -471,11 +507,19 @@ async function cachedTotalUsage(root: string): Promise<number | undefined> {
 		// A spill that finished during the scan may have been read at its partial size, and its hold is gone by
 		// now: the total is used only when no spill finished while it was read.
 		if ((totalEpochs.get(root) ?? 0) === epoch) {
-			totalScans.set(root, { at: now, bytes, sizes });
-			return bytes;
+			const fresh: TotalScan = { at: now, bytes, sizes };
+			totalScans.set(root, fresh);
+			return fresh;
 		}
 	}
 	return undefined;
+}
+
+/** The bytes that running spills' files hold in a scan. Their budget holds cover them, so a budget leaves them out. */
+function runningBytesIn(sizes: Map<string, number>): number {
+	let total = 0;
+	for (const file of runningFiles.keys()) total += sizes.get(file) ?? 0;
+	return total;
 }
 
 async function sumAllRawFiles(dir: string, depth: number, sizes: Map<string, number>): Promise<number> {

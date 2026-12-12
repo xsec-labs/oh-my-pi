@@ -121,7 +121,7 @@ export interface BashExecutorOptions {
 	 * when `rawSpill` was given. A timeout or abort returns before the native run
 	 * settles, so the callback may run after `executeBash` has returned.
 	 */
-	onRawSpill?: (report: BashRawSpillReport) => void;
+	onRawSpill?: (report: BashRawSpillReport, late?: boolean) => void;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -655,7 +655,7 @@ async function executeUserShellPty(run: {
 	graphics: TerminalGraphicsDecoder;
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
 	rawSpill?: BashRawSpillOptions;
-	onRawSpill?: (report: BashRawSpillReport) => void;
+	onRawSpill?: (report: BashRawSpillReport, late?: boolean) => void;
 }): Promise<BashResult> {
 	const session = new PtySession();
 	// The spill takes the decoded PTY stream, before graphics extraction and sanitizing.
@@ -953,7 +953,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				}
 			},
 		);
-		reportRawSpillWhenSettled(runPromise, options?.onRawSpill);
+		let returned = false;
+		reportRawSpillWhenSettled(runPromise, options?.onRawSpill, () => returned);
 		options?.onStart?.(() => executionShell.pids());
 
 		const winner = await Promise.race<
@@ -987,12 +988,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					? `Command timed out after ${seconds} seconds; the shell backend did not respond, so any output above may be incomplete`
 					: `Command timed out after ${seconds} seconds`;
 			}
+			const traceFields = settleTrace();
+			const cancelledOutput = await dump(notice);
+			// From here the result is final: a report that settles later is late and dropped (see reportRawSpillWhenSettled).
+			returned = true;
 			return {
 				exitCode: undefined,
 				cancelled: true,
 				...(winner.kind === "timeout" ? { timedOut: true } : {}),
-				...settleTrace(),
-				...(await dump(notice)),
+				...traceFields,
+				...cancelledOutput,
 			};
 		}
 		if (timeoutTimer) {

@@ -41,7 +41,7 @@ describe("bash raw spill", () => {
 	let tempDir: string;
 
 	beforeEach(async () => {
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-raw-spill-"));
+		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "bash-raw-spill-"));
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: tempDir });
 	});
@@ -80,7 +80,7 @@ describe("bash raw spill", () => {
 		expectedExitCode = 0,
 	): Promise<void> {
 		const fixture = path.join(tempDir, `${name}.dat`);
-		fs.writeFileSync(fixture, bytes);
+		await Bun.write(fixture, bytes);
 		const spillPath = path.join(tempDir, `${name}.raw`);
 		const { result, reports } = await runWithSpill(`cat '${fixture}'${shellTail}`, {
 			path: spillPath,
@@ -97,11 +97,11 @@ describe("bash raw spill", () => {
 		expect(report.complete).toBe(true);
 		expect(report.error ?? null).toBeNull();
 		expect(report.sha256).toBe(sha256(bytes));
-		const onDisk = fs.readFileSync(spillPath);
+		const onDisk = Buffer.from(await Bun.file(spillPath).arrayBuffer());
 		expect(onDisk.length).toBe(bytes.length);
 		expect(sha256(onDisk)).toBe(sha256(bytes));
 		if (process.platform !== "win32") {
-			expect(fs.statSync(spillPath).mode & 0o777).toBe(0o600);
+			expect((await fs.promises.stat(spillPath)).mode & 0o777).toBe(0o600);
 		}
 	}
 
@@ -153,7 +153,7 @@ describe("bash raw spill", () => {
 	it("drops bytes past the cap, marks the report truncated and hashes only what it kept", async () => {
 		const bytes = textLines(11000, i => `${i.toString(36).padStart(4, "0")}\n`);
 		const fixture = path.join(tempDir, "cap.dat");
-		fs.writeFileSync(fixture, bytes);
+		await Bun.write(fixture, bytes);
 		const spillPath = path.join(tempDir, "cap.raw");
 		const cap = 1000;
 		const { reports } = await runWithSpill(`cat '${fixture}'`, { path: spillPath, maxBytes: cap }, 60_000);
@@ -165,12 +165,12 @@ describe("bash raw spill", () => {
 		expect(report.bytes).toBe(cap);
 		const kept = bytes.subarray(0, cap);
 		expect(report.sha256).toBe(sha256(kept));
-		expect(sha256(fs.readFileSync(spillPath))).toBe(sha256(kept));
+		expect(sha256(Buffer.from(await Bun.file(spillPath).arrayBuffer()))).toBe(sha256(kept));
 	});
 
 	it("refuses to replace a file that already exists and says why", async () => {
 		const spillPath = path.join(tempDir, "existing.raw");
-		fs.writeFileSync(spillPath, "keep me");
+		await Bun.write(spillPath, "keep me");
 		const { reports } = await runWithSpill("printf 'output'", { path: spillPath, maxBytes: RAW_CAP }, 60_000);
 		const [report] = reports;
 		expect(report).toBeDefined();
@@ -178,7 +178,7 @@ describe("bash raw spill", () => {
 		expect(report.complete).toBe(false);
 		expect(report.bytes).toBe(0);
 		expect(report.error).toBeTruthy();
-		expect(fs.readFileSync(spillPath, "utf8")).toBe("keep me");
+		expect(await Bun.file(spillPath).text()).toBe("keep me");
 	});
 
 	it("creates a missing parent directory with mode 0700 and writes the file there", async () => {
@@ -190,9 +190,9 @@ describe("bash raw spill", () => {
 		if (!report) return;
 		expect(report.complete).toBe(true);
 		expect(report.error ?? null).toBeNull();
-		expect(fs.readFileSync(spillPath, "utf8")).toBe("output");
+		expect(await Bun.file(spillPath).text()).toBe("output");
 		if (process.platform !== "win32") {
-			expect(fs.statSync(parent).mode & 0o777).toBe(0o700);
+			expect((await fs.promises.stat(parent)).mode & 0o777).toBe(0o700);
 		}
 	});
 
@@ -209,7 +209,7 @@ describe("bash raw spill", () => {
 		});
 		expect(result.timedOut).toBe(true);
 		expect(received.report?.complete).toBe(false);
-		expect(received.report?.bytes).toBe(fs.statSync(spillPath).size);
+		expect(received.report?.bytes).toBe((await fs.promises.stat(spillPath)).size);
 	}, 60_000);
 
 	it("reports the raw file of a run that timed out, even after executeBash returned", async () => {
@@ -223,7 +223,7 @@ describe("bash raw spill", () => {
 		});
 		expect(result.timedOut).toBe(true);
 		const report = await delivered.promise;
-		const onDisk = fs.readFileSync(spillPath);
+		const onDisk = Buffer.from(await Bun.file(spillPath).arrayBuffer());
 		expect(onDisk.toString("utf8")).toBe("before");
 		expect(report.bytes).toBe(onDisk.length);
 		expect(report.sha256).toBe(sha256(onDisk));
@@ -248,7 +248,7 @@ describe("bash raw spill", () => {
 			clearTimeout(abortTimer);
 		}
 		const report = await delivered.promise;
-		const onDisk = fs.readFileSync(spillPath);
+		const onDisk = Buffer.from(await Bun.file(spillPath).arrayBuffer());
 		expect(onDisk.toString("utf8")).toBe("before");
 		expect(report.bytes).toBe(onDisk.length);
 		expect(report.sha256).toBe(sha256(onDisk));
@@ -303,10 +303,9 @@ describe("bash raw spill budget on the agent bash tool", () => {
 		return new BashTool(session);
 	}
 
-	function rawSpillFiles(): string[] {
-		const rawDir = path.join(cwd, "artifacts", "raw");
-		if (!fs.existsSync(rawDir)) return [];
-		return fs.readdirSync(rawDir).filter(name => name.endsWith(".bin"));
+	async function rawSpillFiles(): Promise<string[]> {
+		const names = await fs.promises.readdir(path.join(cwd, "artifacts", "raw")).catch((): string[] => []);
+		return names.filter(name => name.endsWith(".bin"));
 	}
 
 	it.skipIf(process.platform === "win32")(
@@ -317,7 +316,7 @@ describe("bash raw spill budget on the agent bash tool", () => {
 			const tool = bashTool({ asyncJobs: false });
 			await tool.execute("call-0", { command: "printf 'one\\n'" });
 			await tool.execute("call-1", { command: "printf 'two\\n'" });
-			expect(rawSpillFiles()).toHaveLength(2);
+			expect(await rawSpillFiles()).toHaveLength(2);
 		},
 	);
 
@@ -329,7 +328,7 @@ describe("bash raw spill budget on the agent bash tool", () => {
 			await manager.waitForAll();
 			await tool.execute("call-1", { command: "printf 'two\\n'", async: true });
 			await manager.waitForAll();
-			expect(rawSpillFiles()).toHaveLength(2);
+			expect(await rawSpillFiles()).toHaveLength(2);
 		},
 	);
 });
@@ -343,11 +342,11 @@ describe("bash raw spill on the user shell PTY", () => {
 
 	beforeEach(async () => {
 		if (!zshPath) throw new Error("the user-shell PTY tests need zsh on PATH; CI installs it on the test jobs");
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-raw-spill-pty-"));
+		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "bash-raw-spill-pty-"));
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: tempDir });
 		// An empty .zshrc keeps an interactive zsh from starting zsh-newuser-install, which waits for a key.
-		fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+		await Bun.write(path.join(tempDir, ".zshrc"), "");
 		cfgShellPath.set(Settings.instance, zshPath);
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 			shell: zshPath,
@@ -381,7 +380,7 @@ describe("bash raw spill on the user shell PTY", () => {
 		expect(reports).toHaveLength(1);
 		const [report] = reports;
 		if (!report) return;
-		const onDisk = fs.readFileSync(spillPath);
+		const onDisk = Buffer.from(await Bun.file(spillPath).arrayBuffer());
 		expect(onDisk.toString("utf8")).toContain("pty-first");
 		expect(onDisk.toString("utf8")).toContain("pty-second");
 		expect(report.path).toBe(spillPath);
@@ -449,6 +448,6 @@ describe("bash raw spill on the user shell PTY", () => {
 		});
 		expect(result.exitCode).toBe(0);
 		expect(reports).toHaveLength(0);
-		expect(fs.existsSync(spillPath)).toBe(false);
+		expect(await Bun.file(spillPath).exists()).toBe(false);
 	}, 30_000);
 });

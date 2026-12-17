@@ -49,6 +49,7 @@ import {
 	cfgOperatorUnpausedProviders,
 } from "../config/model-settings";
 import { cfgRetryUsageReservePct } from "./settings";
+import { readHandoffValue } from "../xsec/handoff";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
 
@@ -114,11 +115,13 @@ let cachedConfigPromise: Promise<AuthBrokerClientConfig | null> | null = null;
  * retried. Concurrent callers share one in-flight resolution.
  */
 export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null> {
-	const key = `${process.env.OMP_AUTH_BROKER_URL ?? ""}\u0000${process.env.OMP_AUTH_BROKER_TOKEN ?? ""}\u0000${getAgentDir()}`;
+	const handoffToken = readHandoffValue("OMP_AUTH_BROKER_TOKEN");
+	const key = `${process.env.OMP_AUTH_BROKER_URL ?? ""}\u0000${process.env.OMP_AUTH_BROKER_TOKEN ?? ""}\u0000${handoffToken ?? ""}\u0000${getAgentDir()}`;
 	if (cachedConfigPromise && cachedConfigKey === key) return cachedConfigPromise;
 	const promise = resolveAuthBrokerConfigShared({
 		agentDir: getAgentDir(),
 		configValueResolver: resolveConfigValue,
+		handoffToken,
 	});
 	cachedConfigKey = key;
 	cachedConfigPromise = promise;
@@ -182,7 +185,11 @@ export function createAuthStorageSettingsSync(
 ): AuthStorageSettingsSync {
 	const settings = "settings" in scope ? scope.settings : scope;
 	const agentDir = settings.getAgentDir();
-	const resolveOptions = { agentDir, configValueResolver: resolveConfigValue };
+	const resolveOptions = {
+		agentDir,
+		configValueResolver: resolveConfigValue,
+		handoffToken: readHandoffValue("OMP_AUTH_BROKER_TOKEN"),
+	};
 	// Snapshot the connection `authStorage` was opened with, before any edit lands.
 	let activeBroker: Promise<AuthBrokerClientConfig | null> = resolveAuthBrokerConfigShared(resolveOptions).catch(
 		() => null,
@@ -261,6 +268,7 @@ export function discoverAuthStorage(
 		...options,
 		agentDir,
 		configValueResolver: resolveConfigValue,
+		handoffToken: options?.handoffToken ?? readHandoffValue("OMP_AUTH_BROKER_TOKEN"),
 	});
 }
 

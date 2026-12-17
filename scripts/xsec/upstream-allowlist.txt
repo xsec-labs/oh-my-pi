@@ -18,8 +18,8 @@ packages/coding-agent/src/mcp/tool-bridge.ts 2 packages/coding-agent/test/mcp*.t
 # It calls src/xsec/acp-auto-title.ts too, to push a generated session title: an import, a record field and its unsubscribe.
 # It also calls src/xsec/usage-request.ts to send the per-request token notification (PI_ACP_USAGE_REQUESTS): an import, a type member and the message_end branch.
 packages/coding-agent/src/modes/acp/acp-agent.ts 56 packages/coding-agent/test/acp-*.test.ts
-# main.ts calls src/xsec/acp-auto-title.ts so an ACP host can opt in to session titles (PI_ACP_AUTO_TITLE): an import, the call, its use in the PI_NO_TITLE condition and in autoTitle, and the session factory's title prompt (it follows the user's language).
-packages/coding-agent/src/main.ts 10 packages/coding-agent/test/acp-lazy-startup.test.ts packages/coding-agent/test/main-headless-timing.test.ts
+# main.ts calls src/xsec/acp-auto-title.ts so an ACP host can opt in to session titles (PI_ACP_AUTO_TITLE), and calls src/xsec/handoff.ts to eagerly consume and unlink XSEC_OMP_HANDOFF_PATH at startup.
+packages/coding-agent/src/main.ts 12 packages/coding-agent/test/acp-lazy-startup.test.ts packages/coding-agent/test/main-headless-timing.test.ts
 packages/coding-agent/src/secrets/index.ts 3 packages/coding-agent/test/secrets-obfuscator.test.ts packages/coding-agent/test/secrets-prefilter.test.ts
 packages/coding-agent/src/secrets/obfuscator.ts 40 packages/coding-agent/test/secrets-obfuscator.test.ts packages/coding-agent/test/secrets-fast-paths.test.ts packages/coding-agent/test/secrets-prefilter.test.ts
 packages/coding-agent/src/secrets/placeholder.ts 6 packages/coding-agent/test/secrets-obfuscator.test.ts packages/coding-agent/test/secrets-prefilter.test.ts
@@ -65,3 +65,7 @@ crates/pi-shell/src/shell.rs 77 packages/natives/test/native.test.ts
 crates/pi-natives/src/shell.rs 57 packages/natives/test/native.test.ts
 packages/natives/native/index.d.ts 31 packages/natives/test/native.test.ts
 packages/coding-agent/src/exec/bash-executor.ts 33 packages/coding-agent/test/bash-failure-result.test.ts packages/coding-agent/test/bash-job-lifecycle.test.ts packages/coding-agent/test/bash-session-state.test.ts
+# Read auth-broker and MCP tokens from the one-shot XSEC_OMP_HANDOFF_PATH file (src/xsec/handoff.ts) without leaving them in process.env.
+packages/ai/src/auth-broker/discover.ts 5 packages/ai/test/auth-broker-config-discovery.test.ts packages/ai/test/auth-broker-nested-config.test.ts
+packages/coding-agent/src/discovery/helpers.ts 3 packages/coding-agent/test/discovery/helpers.test.ts packages/coding-agent/test/discovery/mcp-json.test.ts
+packages/coding-agent/src/session/auth-broker-config.ts 12 packages/coding-agent/test/auth-broker-live-settings.test.ts packages/coding-agent/test/auth-broker-snapshot-cache.test.ts

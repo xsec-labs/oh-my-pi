@@ -39,11 +39,13 @@ export interface AuthBrokerClientConfig {
 export interface ResolveAuthBrokerConfigOptions {
 	agentDir?: string;
 	configValueResolver?: (config: string) => Promise<string | undefined>;
+	handoffToken?: string;
 }
 
 export interface DiscoverAuthStorageOptions {
 	agentDir?: string;
 	configValueResolver?: (config: string) => Promise<string | undefined>;
+	handoffToken?: string;
 	cachePath?: string;
 	sourceLabel?: string;
 	/** Programmatic pool for SDK hosts. Takes precedence over the environment file. */
@@ -386,7 +388,7 @@ export async function resolveAuthBrokerConfig(
 	const resolveConfig = options.configValueResolver ?? defaultResolveConfigValue;
 
 	const envUrl = process.env.OMP_AUTH_BROKER_URL;
-	const envToken = process.env.OMP_AUTH_BROKER_TOKEN;
+	const envToken = process.env.OMP_AUTH_BROKER_TOKEN || options.handoffToken;
 
 	let url = envUrl && envUrl.length > 0 ? envUrl : undefined;
 	let configToken: string | undefined;
@@ -517,6 +519,7 @@ export async function discoverAuthStorage(options: DiscoverAuthStorageOptions = 
 	const brokerConfig = await resolveAuthBrokerConfig({
 		agentDir,
 		configValueResolver: options.configValueResolver,
+		handoffToken: options.handoffToken,
 	});
 	const { accountPolicies, defaultReservePct } = await loadAuthAccountPolicyConfig({
 		agentDir,

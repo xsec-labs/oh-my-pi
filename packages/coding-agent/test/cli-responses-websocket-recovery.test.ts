@@ -18,6 +18,10 @@ import type { AgentSessionEvent } from "../src/session/agent-session";
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 const promptTimeout = 25_000;
 const testTimeout = 60_000;
+const defaultFirstEventTimeoutSeconds = 5;
+const defaultIdleTimeoutSeconds = 2;
+const firstEventTimeoutSeconds = 2;
+const idleTimeoutSeconds = 0.2;
 
 /** Launch the real source CLI, never RpcClient's ambient-env-merging default spawn. */
 async function withCli(
@@ -70,8 +74,8 @@ async function withCli(
 			retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1000, modelFallback: false },
 			providers: {
 				openaiResponsesWebsockets: options.websockets === "default" ? undefined : (options.websockets ?? true),
-				streamFirstEventTimeoutSeconds: options.first ?? 1,
-				streamIdleTimeoutSeconds: options.idle ?? 1,
+				streamFirstEventTimeoutSeconds: options.first ?? defaultFirstEventTimeoutSeconds,
+				streamIdleTimeoutSeconds: options.idle ?? defaultIdleTimeoutSeconds,
 				cacheWarming: "off",
 			},
 			compaction: { enabled: false },
@@ -93,6 +97,7 @@ async function withCli(
 		SHELL: "/bin/sh",
 		NO_COLOR: "1",
 		TERM: "dumb",
+		PI_TEST_RUNTIME: "1",
 		...(process.env.PI_NATIVES_DIR ? { PI_NATIVES_DIR: process.env.PI_NATIVES_DIR } : {}),
 	};
 	const client = new RpcClient({
@@ -592,7 +597,10 @@ describe("real CLI Responses WebSocket recovery", () => {
 						},
 						// A first-event deadline shorter than ~1 s can expire during the WebSocket
 						// handshake on a loaded machine, before the request reaches the socket.
-						{ first: 1, idle: phase === "idle" ? 0.2 : 1 },
+						{
+							first: phase === "first-event" ? firstEventTimeoutSeconds : defaultFirstEventTimeoutSeconds,
+							idle: phase === "idle" ? idleTimeoutSeconds : defaultIdleTimeoutSeconds,
+						},
 					);
 				} finally {
 					await fixture.server.stop(true);

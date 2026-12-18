@@ -3422,6 +3422,8 @@ export interface PtyRunResult {
   cancelled: boolean
   /** Whether command timed out. */
   timedOut: boolean
+  /** Whether the output drain was given up on before EOF, so the output tail may be missing. */
+  drainAbandoned: boolean
 }
 
 /** Options for running a command in a PTY session. */

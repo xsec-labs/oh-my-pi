@@ -98,11 +98,14 @@ pub struct PtyArgvStartOptions<'env> {
 #[napi(object)]
 pub struct PtyRunResult {
 	/// Exit code when the command completes.
-	pub exit_code: Option<i32>,
+	pub exit_code:       Option<i32>,
 	/// Whether command was cancelled by signal/user kill.
-	pub cancelled: bool,
+	pub cancelled:       bool,
 	/// Whether command timed out.
-	pub timed_out: bool,
+	pub timed_out:       bool,
+	/// Whether the output drain was given up on before EOF, so the output tail
+	/// may be missing.
+	pub drain_abandoned: bool,
 }
 
 #[derive(Clone)]
@@ -625,7 +628,7 @@ fn run_pty_sync(
 	{
 		drop(master);
 	}
-	await_pty_output_drain(
+	let drain_abandoned = await_pty_output_drain(
 		pump_done_rx,
 		reader_thread,
 		queued,
@@ -634,7 +637,7 @@ fn run_pty_sync(
 		|| abort_pump.abort(),
 	);
 	drop(pump_task);
-	Ok(PtyRunResult { exit_code, cancelled, timed_out })
+	Ok(PtyRunResult { exit_code, cancelled, timed_out, drain_abandoned })
 }
 
 /// Wait for the JS pump after the child has exited and the master is dropped.
@@ -653,6 +656,10 @@ fn run_pty_sync(
 /// the pump task to observe abort so `start()` does not resolve while
 /// `call_async` is still in Rust. An already-queued napi callback can still
 /// run once; TSFN work lives on the JS thread.
+///
+/// Returns `true` when the drain was given up on: `stop_pump` ran before the
+/// reader reached EOF, so the output may be incomplete. A run whose reader
+/// reached EOF returns `false`.
 fn await_pty_output_drain(
 	pump_done_rx: flume::Receiver<()>,
 	reader_thread: std::thread::JoinHandle<()>,
@@ -660,7 +667,7 @@ fn await_pty_output_drain(
 	in_js: &AtomicBool,
 	abandon_slow_js: bool,
 	stop_pump: impl FnOnce(),
-) {
+) -> bool {
 	let mut stop_pump = Some(stop_pump);
 
 	if abandon_slow_js {
@@ -672,7 +679,7 @@ fn await_pty_output_drain(
 		if reader_thread.is_finished() {
 			let _ = reader_thread.join();
 		}
-		return;
+		return true;
 	}
 
 	loop {
@@ -681,7 +688,7 @@ fn await_pty_output_drain(
 			// Unbounded by design (#7421, same as shell.rs `drain_handle.await`).
 			let _ = pump_done_rx.recv();
 			let _ = reader_thread.join();
-			return;
+			return false;
 		}
 
 		match pump_done_rx.recv_timeout(STUCK_SLAVE_IDLE) {
@@ -689,7 +696,7 @@ fn await_pty_output_drain(
 				if reader_thread.is_finished() {
 					let _ = reader_thread.join();
 				}
-				return;
+				return false;
 			},
 			Err(flume::RecvTimeoutError::Timeout) => {
 				if reader_thread.is_finished() {
@@ -701,7 +708,7 @@ fn await_pty_output_drain(
 					}
 					drop(queued);
 					let _ = pump_done_rx.recv_timeout(POST_CANCEL_DRAIN_TIMEOUT);
-					return;
+					return true;
 				}
 			},
 		}
@@ -722,6 +729,19 @@ mod reader_queue_tests {
 		BRIDGE_QUEUE_CHUNKS, POST_CANCEL_DRAIN_TIMEOUT, ReaderEvent, STUCK_SLAVE_IDLE,
 		await_pty_output_drain,
 	};
+
+	#[test]
+	fn drain_after_reader_eof_is_not_abandoned() {
+		let (pump_tx, pump_rx) = flume::bounded::<()>(1);
+		let reader = std::thread::spawn(|| {});
+		let (queued, _) = flume::bounded::<ReaderEvent>(BRIDGE_QUEUE_CHUNKS);
+		let in_js = AtomicBool::new(false);
+		let _ = pump_tx.send(());
+		let abandoned = await_pty_output_drain(pump_rx, reader, queued, &in_js, false, || {
+			panic!("stop_pump must not run once the reader reached EOF");
+		});
+		assert!(!abandoned);
+	}
 
 	#[test]
 	fn drain_waits_for_slow_js_after_reader_eof() {
@@ -776,13 +796,14 @@ mod reader_queue_tests {
 		let in_js = AtomicBool::new(false);
 		let stopped = AtomicBool::new(false);
 		let start = Instant::now();
-		await_pty_output_drain(pump_rx, reader, queued, &in_js, false, || {
+		let abandoned = await_pty_output_drain(pump_rx, reader, queued, &in_js, false, || {
 			stopped.store(true, Ordering::Release);
 		});
 		let elapsed = start.elapsed();
 		assert!(elapsed >= STUCK_SLAVE_IDLE);
 		assert!(elapsed < STUCK_SLAVE_IDLE + Duration::from_secs(2));
 		assert!(stopped.load(Ordering::Acquire), "open slave must stop the pump");
+		assert!(abandoned, "an open slave that never reaches EOF is an abandoned drain");
 	}
 
 	#[test]

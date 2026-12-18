@@ -1283,6 +1283,9 @@ export function createSubagentSettings(
 			// rejected the context (#13211). A per-spawn override still wins.
 			"compaction.midTurnEnabled": true,
 			...overrides,
+			// Subagents do not spill: each Bun Worker keeps its own budget maps, so a spill there would not count
+			// against the session and total quotas. One budget shared across workers is a #1472 follow-up.
+			"rawSpill.enabled": false,
 		},
 		{ derived: true },
 	);

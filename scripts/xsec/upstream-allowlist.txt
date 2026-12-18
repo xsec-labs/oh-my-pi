@@ -53,7 +53,9 @@ packages/coding-agent/src/modes/controllers/extension-ui-controller.ts 4 package
 packages/coding-agent/src/modes/runtime-init.ts 1 packages/coding-agent/test/extensions-runner.test.ts
 # session.ts and session-transfer.ts call src/xsec/session-restore-secrets.ts and session-pack-secrets.ts for `omp session pack --restore-secrets`: an import, the option and its validation, the call and the report line.
 packages/coding-agent/src/commands/session.ts 28 packages/coding-agent/test/session-transfer-*.test.ts
-packages/coding-agent/src/session/session-transfer.ts 45 packages/coding-agent/test/session-transfer-*.test.ts
+packages/coding-agent/src/session/session-transfer.ts 46 packages/coding-agent/test/session-transfer-*.test.ts
+# session-transfer-archive.test.ts gets one test: a session pack leaves raw/ out and keeps the other artifacts (plan §5.5).
+packages/coding-agent/test/session-transfer-archive.test.ts 18 packages/coding-agent/test/session-transfer-archive.test.ts
 # The loop breaker (src/xsec/loop-breaker.ts) ends a run a repeating model ignores the guard's redirect for. stream-guards.ts constructs it and asks it after the guard's own verdict: an import, a field, the call and the return type. agent-session.ts hands its { stop: true } back to the agent loop as the turn-end hook's result.
 packages/coding-agent/src/session/stream-guards.ts 13 packages/coding-agent/test/agent-session-tool-call-loop-guard.test.ts packages/coding-agent/test/advisor-tool-call-loop-guard.test.ts
 # The agent loop ends the run normally when the onTurnEnd hook returns { stop: true, message? }: the AgentTurnEndHook type, the hook result in emitTurnEnd, and the check after it, which appends the hook's closing message to the run so agent_end.messages carries it.
@@ -68,8 +70,19 @@ crates/pi-shell/Cargo.toml 1 packages/natives/test/native.test.ts
 crates/pi-shell/src/lib.rs 5 packages/natives/test/native.test.ts
 crates/pi-shell/src/shell.rs 77 packages/natives/test/native.test.ts
 crates/pi-natives/src/shell.rs 57 packages/natives/test/native.test.ts
-packages/natives/native/index.d.ts 31 packages/natives/test/native.test.ts
+packages/natives/native/index.d.ts 33 packages/natives/test/native.test.ts
 packages/coding-agent/src/exec/bash-executor.ts 33 packages/coding-agent/test/bash-failure-result.test.ts packages/coding-agent/test/bash-job-lifecycle.test.ts packages/coding-agent/test/bash-session-state.test.ts
+packages/coding-agent/src/tools/bash.ts 17 packages/coding-agent/test/bash-*.test.ts packages/coding-agent/test/agent-session-bash-*.test.ts
+packages/coding-agent/src/session/bash-runner.ts 8 packages/coding-agent/test/agent-session-bash-*.test.ts packages/coding-agent/test/bash-session-state.test.ts
+packages/tui/src/tools/bash.ts 13 packages/tui/test/bash-*.test.ts
+# A resumed session's raw spill ids start above the ids already in its raw/ folder (xsec/raw-spill.ts highestRawSpillId), so a new spill never reuses a file name. One import and one line in scanExistingIds.
+packages/coding-agent/src/session/artifacts.ts 3 packages/coding-agent/test/artifacts-*.test.ts
+# createSubagentSettings in task/executor.ts sets rawSpill.enabled to false: a subagent runs in its own Bun Worker with its own budget maps, so its spill would not count against the session and total quotas. One line in the settings override.
+packages/coding-agent/src/task/executor.ts 3 packages/coding-agent/test/task-executor-*.test.ts
+# session-manager.ts calls forgetRawSpillTotals (src/xsec/raw-spill.ts) in a finally block after the session artifacts are copied, so the next quota plan rescans the raw total the copy changed; it also calls beginRawSpillMove before moveTo moves the artifacts directory and finishRawSpillMove after it (in a finally), so a running raw spill whose file moved keeps its budget hold: an import, the two calls and the try/finally.
+packages/coding-agent/src/session/session-manager.ts 14 packages/coding-agent/test/session-manager-*.test.ts
+crates/pi-natives/src/pty.rs 43 packages/natives/test/native.test.ts
+packages/coding-agent/src/tools/bash-interactive.ts 2 packages/coding-agent/test/tools/bash-interactive.test.ts
 # Read auth-broker and MCP tokens from the one-shot XSEC_OMP_HANDOFF_PATH file (src/xsec/handoff.ts) without leaving them in process.env.
 packages/ai/src/auth-broker/discover.ts 5 packages/ai/test/auth-broker-config-discovery.test.ts packages/ai/test/auth-broker-nested-config.test.ts
 packages/coding-agent/src/discovery/helpers.ts 3 packages/coding-agent/test/discovery/helpers.test.ts packages/coding-agent/test/discovery/mcp-json.test.ts

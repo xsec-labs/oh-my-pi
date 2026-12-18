@@ -29,6 +29,7 @@ import { isTaskToolDetails, type StructuredSubagentSchemaMode } from "@oh-my-pi/
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { beginRawSpillMove, forgetRawSpillTotals, renumberStrandedRaw, rewriteRawSpillPaths } from "../xsec/raw-spill";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -213,6 +214,8 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 				error: toError(error).message,
 			});
 		}
+	} finally {
+		forgetRawSpillTotals();
 	}
 }
 
@@ -2697,8 +2700,15 @@ export class SessionManager {
 						if (artifactStat?.isDirectory()) {
 							// Only a whole-directory rename can be undone by renaming back;
 							// a merge leaves the rollback below to the session file alone.
-							artifactsRenamed =
-								(await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir)) === "renamed";
+							const finishRawSpillMove = beginRawSpillMove(oldArtifactsDir);
+							try {
+								artifactsRenamed =
+									(await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir)) === "renamed";
+							} finally {
+								finishRawSpillMove(newArtifactsDir);
+							}
+							const renamed = await renumberStrandedRaw(oldArtifactsDir, newArtifactsDir);
+							if (rewriteRawSpillPaths(this.#entries, renamed)) this.#bodyRevision++;
 						}
 					}
 				} catch (err) {

@@ -125,6 +125,24 @@ describe("omp session pack/unpack archive", () => {
 		expect(userImage(after)?.data).toBe(IMAGE_DATA);
 	});
 
+	it("leaves raw bash output out of the archive and keeps the other artifacts (plan §5.5)", async () => {
+		const source = await createLaptopSession();
+		const artifacts = source.slice(0, -".jsonl".length);
+		await Bun.write(path.join(artifacts, "raw", "7.bin"), "RAW-UNREDACTED-OUTPUT");
+		const archive = path.join(root, "out", "session.tar");
+		await packSession(source, archive);
+
+		const members = [...(await readArchiveEntries(archive)).keys()];
+		expect(members.some(name => name.endsWith("1.bash.log"))).toBe(true);
+		expect(members.filter(name => name.split("/").includes("raw"))).toEqual([]);
+
+		setAgentDir(agentB);
+		const result = await unpackSession(archive, { cwd: cwdB });
+		const unpackedArtifacts = result.sessionFile.slice(0, -".jsonl".length);
+		expect(fs.existsSync(path.join(unpackedArtifacts, "raw"))).toBe(false);
+		expect(await Bun.file(path.join(unpackedArtifacts, "1.bash.log")).text()).toBe("build output");
+	});
+
 	it("rejects a tampered blob before writing anything", async () => {
 		const source = await createLaptopSession();
 		const id = headerOf(await loadEntriesFromFile(source)).id;

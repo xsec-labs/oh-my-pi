@@ -128,7 +128,7 @@ export async function runInteractiveBashPty(
 					.then(finalize)
 					.catch(error => {
 						sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
-						finalize({ exitCode: undefined, cancelled: false, timedOut: false });
+						finalize({ exitCode: undefined, cancelled: false, timedOut: false, drainAbandoned: false });
 					});
 				return component;
 			},

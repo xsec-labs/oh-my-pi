@@ -138,6 +138,16 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               & $env:BINARY --smoke-test
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+         - name: Set up Bun on Windows
+           # GitHub's windows-2025-vs2026 image (20261213+) lacks unzip in Git Bash, causing
+           # bun-install's `curl https://bun.sh/install | bash` fallback to fail with
+           # `error: unzip is required to install bun`. Installing Bun via oven-sh/setup-bun
+           # first puts bun on PATH so bun-install reuses it (setup_bun=false) without editing
+           # upstream's composite action.
+           if: runner.os == 'Windows'
+           uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: latest
          - uses: ./.github/actions/bun-install
          - name: Install prebuilt native addon
            # On Windows the bun-install action leaves bun on PATH for bash only: it installs bun with the

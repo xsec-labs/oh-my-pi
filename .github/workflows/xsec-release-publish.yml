@@ -1,0 +1,110 @@
+name: xsec release publish (manual darwin-arm64 smoke)
+
+# Publishes a release tag whose xsec release run built all four binaries but could not run the darwin-arm64 smoke job,
+# for example because GitHub assigned no macOS arm64 runner. Whoever starts it has run that smoke and the ACP contract
+# tests on a macOS arm64 machine, against the binary of that run, and gives its SHA-256. It builds nothing and needs no
+# secret. See "Publishing without the darwin-arm64 smoke job" in scripts/xsec/README.md.
+
+on:
+   workflow_dispatch:
+      inputs:
+         version:
+            description: "Existing fork release tag v<upstream>-xsec.<n>"
+            required: true
+            type: string
+         run_id:
+            description: "Id of the xsec release run that built the tagged commit"
+            required: true
+            type: string
+         darwin_arm64_sha256:
+            description: "SHA-256 of the omp-darwin-arm64 binary that was tested by hand"
+            required: true
+            type: string
+
+concurrency:
+   group: "xsec-release-publish-${{ inputs.version }}"
+   cancel-in-progress: false
+
+permissions:
+   contents: read
+
+env:
+   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+   publish:
+      name: Publish a hand-tested release
+      if: github.ref == 'refs/heads/xsec'
+      runs-on: ubuntu-22.04
+      timeout-minutes: 15
+      permissions:
+         contents: write
+         actions: read
+      env:
+         GH_TOKEN: ${{ github.token }}
+         TAG: ${{ inputs.version }}
+         RUN_ID: ${{ inputs.run_id }}
+         TESTED_SHA256: ${{ inputs.darwin_arm64_sha256 }}
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              fetch-depth: 0
+              persist-credentials: false
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.4
+         - name: Check the inputs and the tagged commit
+           env:
+              GITHUB_TOKEN: ${{ github.token }}
+           run: |
+              set -euo pipefail
+              [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)*-xsec\.[0-9]+$ ]] || { echo "::error::version must be v<upstream>-xsec.<n>"; exit 1; }
+              [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run_id must be a number"; exit 1; }
+              [[ "$TESTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::darwin_arm64_sha256 must be 64 lowercase hex digits"; exit 1; }
+              commit="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+              bun scripts/xsec/check-release-tag.ts "$commit"
+              echo "COMMIT=$commit" >> "$GITHUB_ENV"
+         - name: Check the release run
+           # The run is finished, every binary of it is built from the tagged commit, and every other smoke job passed.
+           run: |
+              set -euo pipefail
+              run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.path + " " + .head_sha + " " + .status')"
+              test "$run" = ".github/workflows/xsec-release.yml $COMMIT completed" || { echo "::error::run $RUN_ID is not a finished xsec release run of $COMMIT"; exit 1; }
+              # Only a darwin-arm64 smoke job that never ran (no step started) may be replaced by the hand test.
+              skipped="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "Smoke release binary: darwin-arm64") | .conclusion + " " + (.steps | length | tostring)')"
+              test "$skipped" = "cancelled 0" || { echo "::error::the darwin-arm64 smoke job of run $RUN_ID ran or is missing ($skipped)"; exit 1; }
+              passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "success") | .name')"
+              for job in "Release binary: "{linux-x64,darwin-arm64,darwin-x64,win32-x64} "Smoke release binary: "{linux-x64,darwin-x64,win32-x64}; do
+                 grep -qxF "$job" <<< "$passed" || { echo "::error::job '$job' of run $RUN_ID did not pass"; exit 1; }
+              done
+         - name: Download the binaries of that run
+           run: |
+              set -euo pipefail
+              gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'omp-binary-*' --dir "$RUNNER_TEMP/binaries"
+              mkdir release
+              mv "$RUNNER_TEMP"/binaries/omp-binary-*/* release/
+         - name: Check the hand-tested binary and write SHA256SUMS
+           run: |
+              set -euo pipefail
+              echo "$TESTED_SHA256  release/omp-darwin-arm64" | sha256sum -c -
+              bun run ci:release:checksums release/SHA256SUMS release/omp-darwin-arm64 release/omp-darwin-x64 release/omp-linux-x64 release/omp-windows-x64.exe
+              cd release
+              test "$(ls -A | wc -l)" -eq 5
+              sha256sum -c SHA256SUMS
+         - name: Create the release as a draft
+           # gh refuses an existing release for the tag, so a published release is never overwritten.
+           run: |
+              set -euo pipefail
+              upstream="${TAG#v}"
+              upstream="${upstream%-xsec.*}"
+              notes="$RUNNER_TEMP/release-notes.md"
+              printf '%s\n' \
+                "Fork release $TAG of XSec's oh-my-pi, built from commit $COMMIT on upstream v$upstream." \
+                "" \
+                "Verify the binaries with SHA256SUMS. Desktop identifies a build by this tag and its SHA-256, not by the version that omp --version prints ($upstream)." \
+                "" \
+                "The darwin-arm64 smoke and ACP contract tests of this release were run by hand on a macOS arm64 machine, not on a GitHub runner, against the binary built by release run $RUN_ID." > "$notes"
+              cd release
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" --notes-file "$notes" omp-darwin-arm64 omp-darwin-x64 omp-linux-x64 omp-windows-x64.exe SHA256SUMS
+         - name: Publish the release
+           run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

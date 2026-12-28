@@ -65,11 +65,14 @@ jobs:
               bun scripts/xsec/check-release-tag.ts "$commit"
               echo "COMMIT=$commit" >> "$GITHUB_ENV"
          - name: Check the release run
-           # Every binary of the run is built from the tagged commit, and every smoke job but darwin-arm64 passed.
+           # The run is finished, every binary of it is built from the tagged commit, and every other smoke job passed.
            run: |
               set -euo pipefail
-              run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.path + " " + .head_sha')"
-              test "$run" = ".github/workflows/xsec-release.yml $COMMIT" || { echo "::error::run $RUN_ID is not an xsec release run of $COMMIT"; exit 1; }
+              run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.path + " " + .head_sha + " " + .status')"
+              test "$run" = ".github/workflows/xsec-release.yml $COMMIT completed" || { echo "::error::run $RUN_ID is not a finished xsec release run of $COMMIT"; exit 1; }
+              # Only a darwin-arm64 smoke job that never ran (no step started) may be replaced by the hand test.
+              skipped="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "Smoke release binary: darwin-arm64") | .conclusion + " " + (.steps | length | tostring)')"
+              test "$skipped" = "cancelled 0" || { echo "::error::the darwin-arm64 smoke job of run $RUN_ID ran or is missing ($skipped)"; exit 1; }
               passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "success") | .name')"
               for job in "Release binary: "{linux-x64,darwin-arm64,darwin-x64,win32-x64} "Smoke release binary: "{linux-x64,darwin-x64,win32-x64}; do
                  grep -qxF "$job" <<< "$passed" || { echo "::error::job '$job' of run $RUN_ID did not pass"; exit 1; }

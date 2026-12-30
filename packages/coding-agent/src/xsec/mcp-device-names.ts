@@ -10,6 +10,7 @@ import type { MCPXdevGuidanceProjection } from "../session/session-tools";
 import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { listXdevTools, resolveXdevTool, type XdevState } from "../tools/xdev";
 import { resolveMCPToolByOriginalName, shownToolName, showsOriginalMCPToolNames } from "./mcp-original-name";
+import { listsMCPToolSummaries } from "./mcp-tool-presentation";
 import mcpToolListTemplate from "./mcp-tool-list.md" with { type: "text" };
 
 /** The host's own server. Its tools come first, before those of plugins and user servers. */
@@ -53,6 +54,7 @@ export function renderOriginalMCPToolNames(
 	summaries: ReadonlyMap<string, string> | undefined,
 ): string | undefined {
 	if (!showsOriginalMCPToolNames() || projection.mappings.length === 0) return undefined;
+	const showSummaries = listsMCPToolSummaries();
 	const servers: { name: string; tools: { name: string; summary?: string }[] }[] = [];
 	for (const mapping of projection.mappings) {
 		// A server name is configuration a plugin can set: keep it to one plain heading line.
@@ -60,7 +62,16 @@ export function renderOriginalMCPToolNames(
 		if (servers.at(-1)?.name !== name) servers.push({ name, tools: [] });
 		servers.at(-1)?.tools.push({ name: mapping.label, summary: summaries?.get(mapping.name) });
 	}
-	return prompt.render(mcpToolListTemplate, { servers }).trim();
+	return prompt.render(mcpToolListTemplate, { servers, showSummaries }).trim();
+}
+
+/**
+ * `names` without the mounted MCP tools while {@link renderOriginalMCPToolNames} lists them: that list
+ * tells the model eval can call them, so the eval description need not repeat every name.
+ */
+export function withoutListedMCPTools(names: string[], state: XdevState | undefined): string[] {
+	const listed = new Set(projectOriginalMCPToolNames(state)?.mappings.map(mapping => mapping.label));
+	return listed.size === 0 ? names : names.filter(name => !listed.has(name));
 }
 
 /**

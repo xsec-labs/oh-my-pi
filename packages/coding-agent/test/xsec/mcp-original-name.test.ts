@@ -313,6 +313,73 @@ describe("mcp.toolNames: original", () => {
 	});
 });
 
+describe("mcp.topLevelTools and mcp.toolSummaries", () => {
+	it("keeps the named tools in the request's tool definitions and mounts the rest", async () => {
+		const ran: Ran = [];
+		const { session } = await harness(
+			[
+				call("direct", "mcp__xsec_task_profile", {}),
+				call("original", "task_profile", {}),
+				call("device", "write", { path: "xd://task_profile", content: "{}" }),
+			],
+			{ "mcp.toolNames": "original", "mcp.topLevelTools": ["mcp__xsec_task_profile", "mcp__xsec_gone"] },
+		);
+		await session.refreshMCPTools([
+			mcpTool(ran, "xsec", "task_profile"),
+			mcpTool(ran, "xsec", "cli_search"),
+			mcpTool(ran, "com.other", "task_profile_2"),
+		]);
+
+		expect(session.getActiveToolNames()).toContain("mcp__xsec_task_profile");
+		const mounted = session.getMountedXdevToolNames().filter(name => name.startsWith("mcp__"));
+		expect(mounted.sort()).toEqual(["mcp__com_other_task_profile_2", "mcp__xsec_cli_search"]);
+		expect(session.systemPrompt.join("\n")).not.toContain("- task_profile — ");
+
+		await session.prompt("go");
+		expect(ran).toEqual(["mcp__xsec_task_profile", "mcp__xsec_task_profile", "mcp__xsec_task_profile"]);
+	});
+
+	it("lists names alone when summaries are off, and `read xd://` still gives them", async () => {
+		const ran: Ran = [];
+		const { session } = await harness([call("list", "read", { path: "xd://" })], {
+			"mcp.toolNames": "original",
+			"mcp.toolSummaries": false,
+		});
+		await session.refreshMCPTools([
+			mcpTool(ran, "xsec", "cli_search"),
+			mcpTool(ran, "xsec", "cli_status"),
+			mcpTool(ran, "com.other", "page"),
+		]);
+
+		const prompt = session.systemPrompt.join("\n");
+		expect(prompt).toContain("### xsec\ncli_search, cli_status\n");
+		expect(prompt).toContain("### com.other\npage");
+		expect(prompt).not.toContain("Summary of cli_search");
+
+		await session.prompt("go");
+		expect(resultText(session, "list")).toContain("Summary of cli_search");
+	});
+
+	it("leaves the listed MCP tools out of the eval description, and only those", async () => {
+		const ran: Ran = [];
+		const tools = [mcpTool(ran, "xsec", "task_profile"), mcpTool(ran, "xsec", "cli_search")];
+		const { session } = await harness([], {
+			"mcp.toolNames": "original",
+			"mcp.topLevelTools": ["mcp__xsec_task_profile"],
+		});
+		await session.refreshMCPTools(tools);
+
+		expect(session.getEvalBridgeToolNames()).toContain("cli_search");
+		expect(session.getAdvertisedEvalToolNames()).not.toContain("cli_search");
+		expect(session.getAdvertisedEvalToolNames()).toContain("task_profile");
+		expect(session.getAdvertisedEvalToolNames()).toContain("read");
+
+		const { session: wire } = await harness([], { "mcp.toolNames": "wire" });
+		await wire.refreshMCPTools(tools);
+		expect(wire.getAdvertisedEvalToolNames()).toContain("mcp__xsec_cli_search");
+	});
+});
+
 describe("closestToolNames", () => {
 	it("ranks by the words few names share, so a common prefix decides nothing", () => {
 		const names = ["xsec_finding_upsert", "xsec_cli_search", "xsec_cli_install", "browser_navigate"];

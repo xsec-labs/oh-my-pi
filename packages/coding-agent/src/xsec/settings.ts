@@ -6,6 +6,7 @@
 import { effect, register } from "../config/registry";
 import { MCP_TOOL_NAME_STYLES, setMCPToolNameStyle } from "./mcp-original-name";
 import { MCP_TOOL_NAME_COLLISION_MODES, setMCPToolNameCollisionMode } from "./mcp-tool-collision";
+import { setMCPToolSummaries, setTopLevelMCPTools } from "./mcp-tool-presentation";
 import { setDisabledBuiltinSecretPatterns } from "./secret-builtin-patterns";
 import { DEFAULT_MIN_OBFUSCATE_LENGTH, setMinObfuscateLength } from "./secret-min-length";
 
@@ -35,6 +36,31 @@ export const cfgMcpToolNames = register({
 	default: "wire",
 });
 effect(cfgMcpToolNames, setMCPToolNameStyle);
+
+const NO_TOOLS: readonly string[] = [];
+
+/**
+ * MCP tools the model calls directly, with their schemas in every request, instead of through `xd://`.
+ * Registry names (`mcp__<server>_<tool>`), because only those say which server a tool belongs to. Default:
+ * none. A name no server provides has no effect. The behaviour lives in `./mcp-tool-presentation.ts`.
+ */
+export const cfgMcpTopLevelTools = register({
+	id: "mcp.topLevelTools",
+	type: "array",
+	default: NO_TOOLS,
+});
+effect(cfgMcpTopLevelTools, setTopLevelMCPTools);
+
+/**
+ * Whether the list `mcp.toolNames: original` renders gives each tool its one-line summary. `true` (default).
+ * `false`: names alone, and the model reads `xd://` for the summaries.
+ */
+export const cfgMcpToolSummaries = register({
+	id: "mcp.toolSummaries",
+	type: "boolean",
+	default: true,
+});
+effect(cfgMcpToolSummaries, setMCPToolSummaries);
 
 /**
  * `all` (default): upstream's discovery, which also probes built-in and local providers and the

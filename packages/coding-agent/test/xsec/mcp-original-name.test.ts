@@ -208,10 +208,7 @@ describe("calling an MCP tool by the name its server gave it", () => {
 	it("never runs a tool by an original name that spells another tool's alias", async () => {
 		const ran: Ran = [];
 		const { session } = await harness(
-			[
-				call("direct", "mcp__foo__bar", {}),
-				call("device", "write", { path: "xd://mcp__foo__bar", content: "{}" }),
-			],
+			[call("direct", "mcp__foo__bar", {}), call("device", "write", { path: "xd://mcp__foo__bar", content: "{}" })],
 			{ "mcp.toolNames": "original" },
 		);
 		await session.refreshMCPTools([mcpTool(ran, "foo", "bar"), mcpTool(ran, "com.other", "mcp__foo__bar")]);

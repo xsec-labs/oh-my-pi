@@ -168,7 +168,8 @@ import {
 import { parseMCPToolName } from "@oh-my-pi/pi-tui/tools/mcp";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
-import { resolveMCPToolAlias } from "./mcp/tool-bridge";
+import { projectOriginalMCPToolNames, renderOriginalMCPToolNames } from "./xsec/mcp-device-names";
+import { resolveMCPToolSpelling } from "./xsec/mcp-original-name";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
@@ -321,6 +322,7 @@ import {
 	resolveBuiltinToolPlan,
 	resolveMountedXdevExecutable,
 	SETTINGS_GATED_BUILTIN_TOOL_NAMES,
+	shownMountedNames,
 	supportsExternalThinking,
 	type Tool,
 	type ToolSession,
@@ -4190,9 +4192,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// an MCP alias when there is no state at all. That arm reads a set
 			// already execution-wrapped by `#applyActiveToolsByName`, so a
 			// deselected, `defaultInactive`, or hidden tool stays unreachable and
-			// no permission wrapper is bypassed. Only `mcp__`
-			// names yield candidates, so no first-party tool is reachable this way.
-			return resolveMCPToolAlias(
+			// no permission wrapper is bypassed. Only MCP tools
+			// yield candidates, so no first-party tool is reachable this way.
+			return resolveMCPToolSpelling(
+				toolRegistry,
 				bareName,
 				candidate =>
 					(state ? resolveMountedXdevExecutable(state, candidate) : undefined) ??
@@ -4212,7 +4215,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Mounted devices are absent from the advertised tool set, so a miss on a
 		// device name has nothing to suggest unless the loop is told they exist.
-		const suggestDeviceToolNames = (): Iterable<string> => toolSession.xdev?.mountedNames ?? [];
+		const suggestDeviceToolNames = (): Iterable<string> =>
+			toolSession.xdev ? shownMountedNames(toolSession.xdev) : [];
 		// Cursor's resource frames ask what THIS client's servers advertise; only
 		// live connections have any. Built once: the advisor bridges answer from
 		// the same connections the primary does.
@@ -4417,13 +4421,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const xdevPromptDocs = xdev
 				? planXdevPromptDocs(xdev, cfgToolsXdevDocs.get(settings), cfgToolsXdevInlineDevices.get(settings))
 				: undefined;
-			const projection = projectMountedMCPXdevGuidance(collectMountedMCPToolRoutes(xdev ? listXdevTools(xdev) : []));
+			const projection =
+				projectOriginalMCPToolNames(xdev) ??
+				projectMountedMCPXdevGuidance(collectMountedMCPToolRoutes(xdev ? listXdevTools(xdev) : []));
 			const routedCatalogNames = new Set(
 				projection.mappings
 					.filter(mapping => xdevPromptDocs?.catalog.has(mapping.name))
 					.map(mapping => mapping.name),
 			);
-			if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
+			const originalNameList = renderOriginalMCPToolNames(projection, xdevPromptDocs?.catalog);
+			if (originalNameList) appendParts.push(originalNameList);
+			else if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
 				appendParts.push(
 					prompt
 						.render(mcpXdevGuidanceTemplate, {

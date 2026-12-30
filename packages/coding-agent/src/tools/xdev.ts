@@ -39,6 +39,7 @@ import {
 import { type Tool as AiTool, jsonSchemaToTypeScript, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { resolveToolWireName } from "../utils/tool-wire-name";
+import { closestToolNames, resolveMCPToolByOriginalName, shownToolName } from "../xsec/mcp-original-name";
 import { stripXdUrlPrefix, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { truncateHeadBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveToolTier, type ToolTier } from "./approval";
@@ -119,14 +120,14 @@ export interface XdevDispatch {
 	inner?: unknown;
 }
 
-function renderDocs(inst: Tool, heading = "#", descriptionCap?: number): string {
+function renderDocs(inst: Tool, heading = "#", descriptionCap?: number, name = inst.name): string {
 	const schema = jsonSchemaToTypeScript(toolWireSchema(inst as AiTool));
 	let description = inst.description ?? "";
 	if (descriptionCap !== undefined && description.length > descriptionCap) {
-		description = `${description.slice(0, descriptionCap).trimEnd()}… (full docs: read ${XD_URL_PREFIX}${inst.name})`;
+		description = `${description.slice(0, descriptionCap).trimEnd()}… (full docs: read ${XD_URL_PREFIX}${name})`;
 	}
 	return [
-		`${heading} ${inst.name}${inst.label ? ` — ${inst.label}` : ""}`,
+		`${heading} ${name}${inst.label ? ` — ${inst.label}` : ""}`,
 		"",
 		description,
 		"",
@@ -134,8 +135,13 @@ function renderDocs(inst: Tool, heading = "#", descriptionCap?: number): string 
 		"```ts",
 		`type Args = ${schema};`,
 		"```",
-		`Execute by writing JSON to ${XD_URL_PREFIX}${inst.name}.`,
+		`Execute by writing JSON to ${XD_URL_PREFIX}${name}.`,
 	].join("\n");
+}
+
+/** Full docs under the name the model is shown for the tool. */
+function renderShownDocs(state: XdevState, inst: Tool): string {
+	return renderDocs(inst, "#", undefined, shownToolName(state.tools, inst));
 }
 
 /**
@@ -263,7 +269,7 @@ export const XDEV_EXTERNAL_DESCRIPTION_CAP = 200;
 
 /** Resolve enabled canonical names or unambiguous wire aliases through the session map. */
 export function resolveXdevTool(state: XdevState, name: string): Tool | undefined {
-	const resolved = resolveToolWireName(state.tools, name);
+	const resolved = resolveToolWireName(state.tools, name) ?? resolveMCPToolByOriginalName(state.tools, name);
 	if (!resolved || (!state.mountedNames.has(resolved.name) && !state.isActive(resolved.name))) return undefined;
 	return resolved;
 }
@@ -315,9 +321,17 @@ export function xdevEntries(state: XdevState): Array<{ name: string; summary: st
 	});
 }
 
+/** The names the model is shown for the mounted tools, in presentation order. */
+export function shownMountedNames(state: XdevState): string[] {
+	return listXdevTools(state).map(tool => shownToolName(state.tools, tool));
+}
+
 /** `read xd://` listing with one device per line. */
 export function xdevListing(state: XdevState): string {
-	const rows = xdevEntries(state).map(({ name, summary }) => `${XD_URL_PREFIX}${name.padEnd(14)} ${summary}`);
+	const shownNames = shownMountedNames(state);
+	const rows = xdevEntries(state).map(
+		({ summary }, index) => `${XD_URL_PREFIX}${shownNames[index].padEnd(14)} ${summary}`,
+	);
 	return [
 		`${XD_URL_PREFIX} ${state.mountedNames.size} mounted tool devices.`,
 		...rows,
@@ -328,7 +342,7 @@ export function xdevListing(state: XdevState): string {
 
 /** Docs + schema for any enabled tool. */
 export function xdevDocs(state: XdevState, name: string): string {
-	return renderDocs(resolveRequiredXdevTool(state, name));
+	return renderShownDocs(state, resolveRequiredXdevTool(state, name));
 }
 
 /** Mounted-device placement in the system prompt: inlined docs sections, then one-line catalog entries. */
@@ -355,7 +369,7 @@ export function planXdevPromptDocs(
 	for (const tool of listXdevTools(state)) {
 		const descriptionCap = state.builtInNames.has(tool.name) ? undefined : XDEV_EXTERNAL_DESCRIPTION_CAP;
 		if (shouldInlineXdevTool(state, tool, mode, inlineGlobs)) {
-			const docs = renderDocs(tool, "##", descriptionCap);
+			const docs = renderDocs(tool, "##", descriptionCap, shownToolName(state.tools, tool));
 			if (docs.length <= XDEV_DOCS_PER_DEVICE_CAP && used + docs.length <= XDEV_DOCS_TOTAL_BUDGET) {
 				used += docs.length;
 				sections.push(docs);
@@ -409,7 +423,7 @@ export function xdevDocsFor(
 		const tool = resolveMountedXdevTool(state, name);
 		if (!tool || !shouldInlineXdevTool(state, tool, mode, inlineGlobs)) continue;
 		const descriptionCap = state.builtInNames.has(tool.name) ? undefined : XDEV_EXTERNAL_DESCRIPTION_CAP;
-		const docs = renderDocs(tool, "##", descriptionCap);
+		const docs = renderDocs(tool, "##", descriptionCap, shownToolName(state.tools, tool));
 		if (docs.length > XDEV_DOCS_PER_DEVICE_CAP || used + docs.length > XDEV_DOCS_TOTAL_BUDGET) continue;
 		used += docs.length;
 		sections.push(docs);
@@ -432,8 +446,9 @@ function shouldInlineXdevTool(
 function resolveRequiredXdevTool(state: XdevState, name: string): Tool {
 	const inst = resolveXdevTool(state, name);
 	if (!inst) {
+		const closest = closestToolNames(name, shownMountedNames(state)).map(known => `${XD_URL_PREFIX}${known}`);
 		throw new ToolError(
-			`No such tool: ${XD_URL_PREFIX}${name}. Mounted devices: ${[...state.mountedNames].join(", ")}. Active top-level tools are also dispatchable via ${XD_URL_PREFIX}<tool>.`,
+			`No such tool: ${XD_URL_PREFIX}${name}.${closest.length > 0 ? ` Closest: ${closest.join(", ")}.` : ""} Read ${XD_URL_PREFIX} for every mounted tool.`,
 		);
 	}
 	return inst;
@@ -455,12 +470,12 @@ export async function dispatchXdevTool(
 
 		if (HELP_CONTENT_RE.test(content)) {
 			return {
-				result: { content: [{ type: "text", text: renderDocs(canonical) }] },
+				result: { content: [{ type: "text", text: renderShownDocs(state, canonical) }] },
 				xdev: { tool: name, mode: "help" },
 			};
 		}
 
-		const validated = parseDeviceArgs(canonical, content, toolCallId, () => renderDocs(canonical));
+		const validated = parseDeviceArgs(canonical, content, toolCallId, () => renderShownDocs(state, canonical));
 		// Record the wrapped tool's approval tier so the prewalk coordinator can
 		// tell a read-only device call (e.g. `lsp` navigation) from a real
 		// workspace mutation without re-decoding the payload. Best-effort: a

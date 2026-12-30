@@ -37,6 +37,7 @@ import {
 import type { EvalShadowCellSession } from "../speculation/cell-session";
 import { getActiveEvalShadowCell } from "../speculation/runtime-context";
 import { isEvalBridgeToolCallable } from "../tool-bridge-policy";
+import { canonicalDeviceArgs } from "../../xsec/mcp-device-names";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
 import type { RuntimeCallIdentity } from "./shared/runtime";
 import type { JsStatusEvent } from "./shared/types";
@@ -301,7 +302,8 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 	// Harness `i` is dropped here exactly as `extractIntent` drops it on the direct
 	// path, so tools see identical args from both entry points.
 	const intentIsDeclared = schemaDeclaresIntentField(toolWireSchema(tool));
-	const validationArgs = isRecord(args) ? { ...args } : args;
+	const validationArgs =
+		canonicalDeviceArgs(options.session.xdev, name, args) ?? (isRecord(args) ? { ...args } : args);
 	if (isRecord(validationArgs) && !intentIsDeclared) delete validationArgs[INTENT_FIELD];
 	let validatedArgs: unknown;
 	try {

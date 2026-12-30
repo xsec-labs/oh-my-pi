@@ -26,7 +26,7 @@ import {
 } from "../extensibility/skills";
 import { type LocalProtocolOptions } from "../internal-urls";
 import { stripXdUrlPrefix, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
-import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
+import { deduplicateMCPToolsByName } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "@oh-my-pi/pi-tui/status-line/context-usage";
@@ -60,6 +60,8 @@ import {
 	xdevDocsFor,
 	xdevEntries,
 } from "../tools/xdev";
+import { projectOriginalMCPToolNames } from "../xsec/mcp-device-names";
+import { resolveMCPToolSpelling, shownToolName } from "../xsec/mcp-original-name";
 import type { EditModeSetting } from "../edit/settings";
 import { resolveEditMode } from "../utils/edit-mode";
 import {
@@ -876,6 +878,11 @@ export class SessionTools {
 		return [...new Set([...base, ...mountedNames])];
 	}
 
+	/** The live `xd://` state; undefined while mounting is off. */
+	get xdev(): XdevState | undefined {
+		return this.#xdev;
+	}
+
 	/** Names currently presented as `xd://` devices. */
 	getMountedXdevToolNames(): string[] {
 		return [...(this.#xdev?.mountedNames ?? [])];
@@ -893,7 +900,7 @@ export class SessionTools {
 	 * identity prompt primes the Claude Code spelling `mcp__<server>__<tool>`
 	 * while `createMCPToolName` mints a single separator, so the doubled form is
 	 * a dead end for a tool the session does expose. That retry goes through the
-	 * shared {@link resolveMCPToolAlias}, so an alias two registered tools both
+	 * shared {@link resolveMCPToolSpelling}, so an alias two registered tools both
 	 * answer resolves to nothing here exactly as it does at dispatch — this
 	 * method is public and also picks transcript renderers, so a first-match
 	 * shortcut could render or return the wrong tool.
@@ -902,7 +909,7 @@ export class SessionTools {
 		const bareName = stripXdUrlPrefix(name);
 		const direct = this.#toolRegistry.get(name) ?? this.#toolRegistry.get(bareName);
 		if (direct) return direct;
-		return resolveMCPToolAlias(bareName, candidate => this.#toolRegistry.get(candidate));
+		return resolveMCPToolSpelling(this.#toolRegistry, bareName, candidate => this.#toolRegistry.get(candidate));
 	}
 
 	/**
@@ -910,7 +917,7 @@ export class SessionTools {
 	 *
 	 * Accepts the spellings direct dispatch accepts: an `xd://` prefix and the
 	 * Claude Code `mcp__<server>__<tool>` alias. The alias resolves in one
-	 * {@link resolveMCPToolAlias} pass over every enabled tool (top-level plus
+	 * {@link resolveMCPToolSpelling} pass over every enabled tool (top-level plus
 	 * mounted devices), so an alias two enabled tools answer resolves to nothing.
 	 */
 	getToolForEvalBridge(name: string): AgentTool | undefined {
@@ -919,7 +926,7 @@ export class SessionTools {
 		const named = resolveToolWireName(this.#toolRegistry, bareName);
 		// A registered name never falls through to an alias guess, even when disabled.
 		if (named) return enabled.has(named.name) ? this.#wrapToolForAcpPermission(named) : undefined;
-		const alias = resolveMCPToolAlias(bareName, candidate =>
+		const alias = resolveMCPToolSpelling(this.#toolRegistry, bareName, candidate =>
 			enabled.has(candidate) ? this.#toolRegistry.get(candidate) : undefined,
 		);
 		return alias && this.#wrapToolForAcpPermission(alias);
@@ -931,7 +938,7 @@ export class SessionTools {
 		for (const name of this.getEnabledToolNames()) {
 			const tool = this.#toolRegistry.get(name);
 			if (!tool || !isEvalBridgeToolCallable(tool)) continue;
-			names.add(name);
+			names.add(shownToolName(this.#toolRegistry, tool));
 			if (tool.customWireName && resolveToolWireName(this.#toolRegistry, tool.customWireName) === tool) {
 				names.add(tool.customWireName);
 			}
@@ -1720,8 +1727,11 @@ export class SessionTools {
 			cfgToolsXdevInlineDevices.get(this.#host.settings),
 		);
 		return new Set(
-			projectMountedMCPXdevGuidance(collectMountedMCPToolRoutes(listXdevTools(this.#xdev)))
-				.mappings.filter(mapping => docsPlan.catalog.has(mapping.name))
+			(
+				projectOriginalMCPToolNames(this.#xdev) ??
+				projectMountedMCPXdevGuidance(collectMountedMCPToolRoutes(listXdevTools(this.#xdev)))
+			).mappings
+				.filter(mapping => docsPlan.catalog.has(mapping.name))
 				.map(mapping => mapping.name),
 		);
 	}
@@ -2771,9 +2781,9 @@ export class SessionTools {
 		const describeTool = (tool: AgentTool): string =>
 			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}`;
 		const descriptionSegment = tools.map(describeTool).join("\u0002");
-		const mountedMCPProjection = projectMountedMCPXdevGuidance(
-			collectMountedMCPToolRoutes(this.#xdev ? listXdevTools(this.#xdev) : []),
-		);
+		const mountedMCPProjection =
+			projectOriginalMCPToolNames(this.#xdev) ??
+			projectMountedMCPXdevGuidance(collectMountedMCPToolRoutes(this.#xdev ? listXdevTools(this.#xdev) : []));
 		const mountedMCPRouteSegment =
 			JSON.stringify({
 				mappings: mountedMCPProjection.mappings.map(mapping => [mapping.label, mapping.path] as const),

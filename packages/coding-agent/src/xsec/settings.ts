@@ -4,6 +4,7 @@
  * Desktop sets them through the `--config` file it passes to OMP.
  */
 import { effect, register } from "../config/registry";
+import { MCP_TOOL_NAME_STYLES, setMCPToolNameStyle } from "./mcp-original-name";
 import { MCP_TOOL_NAME_COLLISION_MODES, setMCPToolNameCollisionMode } from "./mcp-tool-collision";
 import { setDisabledBuiltinSecretPatterns } from "./secret-builtin-patterns";
 import { DEFAULT_MIN_OBFUSCATE_LENGTH, setMinObfuscateLength } from "./secret-min-length";
@@ -20,6 +21,20 @@ export const cfgMcpToolNameCollision = register({
 	default: "keep-first",
 });
 effect(cfgMcpToolNameCollision, setMCPToolNameCollisionMode);
+
+/**
+ * The name the model is shown for an MCP tool. `wire` (default): the registry name, in upstream's bounded
+ * route table. `original`: the name its server gave it, in one list of every mounted tool grouped by server.
+ * Both spellings can be called under either value. The behaviour lives in `./mcp-original-name.ts` and
+ * `./mcp-device-names.ts`.
+ */
+export const cfgMcpToolNames = register({
+	id: "mcp.toolNames",
+	type: "enum",
+	values: MCP_TOOL_NAME_STYLES,
+	default: "wire",
+});
+effect(cfgMcpToolNames, setMCPToolNameStyle);
 
 /**
  * `all` (default): upstream's discovery, which also probes built-in and local providers and the

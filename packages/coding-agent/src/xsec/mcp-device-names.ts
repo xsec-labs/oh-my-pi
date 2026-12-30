@@ -7,6 +7,7 @@ import type { BeforeToolCallContext, BeforeToolCallResult } from "@oh-my-pi/pi-a
 import { parseXdUrl, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { MCPXdevGuidanceProjection } from "../session/session-tools";
+import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { listXdevTools, resolveXdevTool, type XdevState } from "../tools/xdev";
 import { resolveMCPToolByOriginalName, shownToolName, showsOriginalMCPToolNames } from "./mcp-original-name";
 import mcpToolListTemplate from "./mcp-tool-list.md" with { type: "text" };
@@ -74,7 +75,7 @@ export function canonicalDeviceArgs(
 ): Record<string, unknown> | undefined {
 	if (!state || toolName !== "write" || typeof args !== "object" || args === null) return undefined;
 	const path = "path" in args ? args.path : undefined;
-	const device = typeof path === "string" ? parseXdUrl(path)?.name : undefined;
+	const device = typeof path === "string" ? parseXdUrl(unwrapHashlineHeaderPath(path))?.name : undefined;
 	if (!device || !resolveMCPToolByOriginalName(state.tools, device)) return undefined;
 	const tool = resolveXdevTool(state, device);
 	return tool && { ...args, path: `${XD_URL_PREFIX}${tool.name}` };

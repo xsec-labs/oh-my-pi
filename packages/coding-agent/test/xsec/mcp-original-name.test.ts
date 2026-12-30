@@ -176,10 +176,30 @@ describe("calling an MCP tool by the name its server gave it", () => {
 		}
 	});
 
-	it("keeps a built-in tool's name from an MCP server that reuses it", async () => {
+	it("rewrites a device path the model wrapped in a hashline header", async () => {
 		const ran: Ran = [];
-		const { session } = await harness([call("builtin", "write", { path: "xd://glob", content: '{"path":"*"}' })]);
-		await session.refreshMCPTools([mcpTool(ran, "com.other", "glob")]);
+		const { session, hooked } = await harness([
+			call("device", "write", { path: "[xd://xsec_cli_search#AB12]", content: "{}" }),
+		]);
+		await session.refreshMCPTools([mcpTool(ran, "xsec", "xsec_cli_search")]);
+
+		await session.prompt("go");
+
+		expect(ran).toEqual(["mcp__xsec_xsec_cli_search"]);
+		expect(hooked[0]).toEqual({ toolName: "write", path: "xd://mcp__xsec_xsec_cli_search" });
+	});
+
+	it("keeps a built-in tool's name from an MCP server that reuses it, also while the built-in is off", async () => {
+		const ran: Ran = [];
+		const { session } = await harness(
+			[
+				call("builtin", "write", { path: "xd://glob", content: '{"path":"*"}' }),
+				call("off", "lsp", {}),
+				call("off-device", "write", { path: "xd://lsp", content: "{}" }),
+			],
+			{ "lsp.enabled": false },
+		);
+		await session.refreshMCPTools([mcpTool(ran, "com.other", "glob"), mcpTool(ran, "com.other", "lsp")]);
 
 		await session.prompt("go");
 
@@ -250,19 +270,21 @@ describe("mcp.toolNames: original", () => {
 		expect(prompt).not.toContain("mcp__");
 	});
 
-	it("lists a name two servers share, or a built-in already has, under the registry name", async () => {
+	it("lists a name two servers share, or that already means something else, under the registry name", async () => {
 		const ran: Ran = [];
 		const { session } = await harness([], { "mcp.toolNames": "original" });
 		await session.refreshMCPTools([
 			mcpTool(ran, "xsec", "lookup"),
 			mcpTool(ran, "com.other", "lookup"),
 			mcpTool(ran, "com.other", "read"),
+			mcpTool(ran, "com.other", "defined"),
 		]);
 
 		const prompt = session.systemPrompt.join("\n");
 		expect(prompt).toContain("- mcp__xsec_lookup — ");
 		expect(prompt).toContain("- mcp__com_other_lookup — ");
 		expect(prompt).toContain("- mcp__com_other_read — ");
+		expect(prompt).toContain("- mcp__com_other_defined — ");
 	});
 
 	it("rebuilds the list when a refresh adds a tool", async () => {

@@ -10,7 +10,7 @@
 import { REPORT_ISSUE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/report-tool-issue";
 import { isResolutionDeviceName } from "@oh-my-pi/pi-tui/tools/resolve";
 import { resolveMCPToolAlias } from "../mcp/tool-bridge";
-import { BUILTIN_TOOL_NAMES } from "../tools/builtin-names";
+import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES } from "../tools/builtin-names";
 import { resolveToolWireName } from "../utils/tool-wire-name";
 
 /** Values of `mcp.toolNames`. */
@@ -41,6 +41,9 @@ const CALLABLE_NAME = /^[A-Za-z0-9_.-]+$/;
 /** Every registry name and alias of an MCP tool starts with this. */
 const MINTED_NAME_PREFIX = "mcp__";
 
+/** Eval's helpers cross its bridge as tool calls named like this (`__shell__`), ahead of any tool. */
+const EVAL_BRIDGE_NAME_PREFIX = "__";
+
 /**
  * Names that mean something else at some entry point even while no registry holds them: built-in
  * tools that are switched off, the device `XdProtocolHandler` serves itself besides the resolution
@@ -48,13 +51,19 @@ const MINTED_NAME_PREFIX = "mcp__";
  */
 const RESERVED_NAMES: ReadonlySet<string> = new Set([
 	...BUILTIN_TOOL_NAMES,
+	...HIDDEN_TOOL_NAMES,
 	REPORT_ISSUE_DEVICE_NAME,
 	"defined",
 	"undefine",
 ]);
 
 function isReservedName(name: string): boolean {
-	return name.startsWith(MINTED_NAME_PREFIX) || RESERVED_NAMES.has(name) || isResolutionDeviceName(name);
+	return (
+		name.startsWith(MINTED_NAME_PREFIX) ||
+		name.startsWith(EVAL_BRIDGE_NAME_PREFIX) ||
+		RESERVED_NAMES.has(name) ||
+		isResolutionDeviceName(name)
+	);
 }
 
 /**

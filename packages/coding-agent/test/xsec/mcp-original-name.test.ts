@@ -278,6 +278,8 @@ describe("mcp.toolNames: original", () => {
 			mcpTool(ran, "com.other", "lookup"),
 			mcpTool(ran, "com.other", "read"),
 			mcpTool(ran, "com.other", "defined"),
+			mcpTool(ran, "com.other", "think"),
+			mcpTool(ran, "com.other", "__shell__"),
 		]);
 
 		const prompt = session.systemPrompt.join("\n");
@@ -285,6 +287,8 @@ describe("mcp.toolNames: original", () => {
 		expect(prompt).toContain("- mcp__com_other_lookup — ");
 		expect(prompt).toContain("- mcp__com_other_read — ");
 		expect(prompt).toContain("- mcp__com_other_defined — ");
+		expect(prompt).toContain("- mcp__com_other_think — ");
+		expect(prompt).not.toContain("- __shell__ — ");
 	});
 
 	it("rebuilds the list when a refresh adds a tool", async () => {

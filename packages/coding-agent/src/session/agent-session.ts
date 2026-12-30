@@ -229,6 +229,7 @@ import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry
 import { cfgSecretsEnabled } from "../secrets/settings";
 import { credentialShapeRedaction } from "../xsec/secret-builtin-patterns";
 import { maskOutboundContext, maskOutboundText } from "../xsec/outbound-context";
+import { withCanonicalDeviceCall } from "../xsec/mcp-device-names";
 import { withdrawQueuedCustomMessages as withdrawQueued } from "../xsec/withdraw-queued";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -2812,7 +2813,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Pre-scheduling tool_call wiring: extension handlers run at arg-prep
 		// time so a block/revision lands before concurrency resolution,
 		// tool_execution_start, and the wrapper's approval gate.
-		this.agent.beforeToolCall = (ctx, signal) => this.#beforeToolCall(ctx, signal);
+		this.agent.beforeToolCall = withCanonicalDeviceCall(
+			() => this.#tools.xdev,
+			(ctx, signal) => this.#beforeToolCall(ctx, signal),
+		);
 		this.agent.providerSessionState = this.#providerSessionState;
 		// Records this session's work writes name it; the getter follows every
 		// re-key (new session, resume, fork, relocation off a contended file).

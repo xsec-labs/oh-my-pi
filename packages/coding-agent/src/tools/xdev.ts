@@ -40,6 +40,7 @@ import { type Tool as AiTool, jsonSchemaToTypeScript, toolWireSchema } from "@oh
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { resolveToolWireName } from "../utils/tool-wire-name";
 import { closestToolNames, resolveMCPToolByOriginalName, shownToolName } from "../xsec/mcp-original-name";
+import { isTopLevelMCPTool } from "../xsec/mcp-tool-presentation";
 import { stripXdUrlPrefix, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { truncateHeadBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveToolTier, type ToolTier } from "./approval";
@@ -86,6 +87,7 @@ export type XdevDocsMode = "inline" | "builtins" | "catalog";
  */
 export function isMountableUnderXdev(tool: { name: string; loadMode?: ToolLoadMode }): boolean {
 	if (tool.name in XDEV_TRANSPORT_TOOLS || tool.name in XDEV_KEEP_TOP_LEVEL) return false;
+	if (isTopLevelMCPTool(tool.name)) return false;
 	return tool.loadMode === "discoverable";
 }
 

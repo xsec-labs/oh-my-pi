@@ -60,7 +60,7 @@ import {
 	xdevDocsFor,
 	xdevEntries,
 } from "../tools/xdev";
-import { projectOriginalMCPToolNames } from "../xsec/mcp-device-names";
+import { projectOriginalMCPToolNames, withoutListedMCPTools } from "../xsec/mcp-device-names";
 import { resolveMCPToolSpelling, shownToolName } from "../xsec/mcp-original-name";
 import type { EditModeSetting } from "../edit/settings";
 import { resolveEditMode } from "../utils/edit-mode";
@@ -837,7 +837,7 @@ export class SessionTools {
 			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#promptSkills.length > 0,
 			evalPreludes: this.#host.evalPreludes(),
 			sessionAgents: this.#host.sessionAgents(),
-			evalToolNames: this.getEvalBridgeToolNames(),
+			evalToolNames: withoutListedMCPTools(this.getEvalBridgeToolNames(), this.#xdev),
 			perCallModelAdvertisement: getPerCallModelAdvertisement(
 				this.#host.settings,
 				this.#host.model(),

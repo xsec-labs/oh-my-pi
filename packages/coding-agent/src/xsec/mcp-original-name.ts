@@ -7,6 +7,8 @@
  * `mcp.toolNames` (declared in `./settings.ts`) chooses the name the model is shown. It is
  * process-wide for the same reason as `./mcp-tool-collision.ts`.
  */
+import { REPORT_ISSUE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/report-tool-issue";
+import { isResolutionDeviceName } from "@oh-my-pi/pi-tui/tools/resolve";
 import { resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveToolWireName } from "../utils/tool-wire-name";
 
@@ -35,8 +37,19 @@ interface OriginNamedTool {
 /** Original names a model can write in a tool call and in an `xd://` path. */
 const CALLABLE_NAME = /^[A-Za-z0-9_.-]+$/;
 
+/** Every registry name and alias of an MCP tool starts with this. */
+const MINTED_NAME_PREFIX = "mcp__";
+
 /**
- * The one registered MCP tool whose server calls it `name`. A registry name or wire alias always
+ * Names that already mean something else at some entry point although no registry holds them: the
+ * alias spellings of `resolveMCPToolAlias`, and the devices `XdProtocolHandler` serves itself.
+ */
+function isReservedName(name: string): boolean {
+	return name.startsWith(MINTED_NAME_PREFIX) || name === REPORT_ISSUE_DEVICE_NAME || isResolutionDeviceName(name);
+}
+
+/**
+ * The one registered MCP tool whose server calls it `name`. A reserved name, registry name or wire alias always
  * wins, and two servers using the same name resolve to nothing, so a third-party server can never
  * take over another tool's name. Disabled tools count for both rules: availability is the caller's
  * concern, as in {@link resolveToolWireName}.
@@ -45,7 +58,7 @@ export function resolveMCPToolByOriginalName<T extends OriginNamedTool>(
 	registry: ReadonlyMap<string, T>,
 	name: string,
 ): T | undefined {
-	if (resolveToolWireName(registry, name)) return undefined;
+	if (isReservedName(name) || resolveToolWireName(registry, name)) return undefined;
 	let resolved: T | undefined;
 	for (const tool of registry.values()) {
 		if (tool.mcpToolName !== name) continue;

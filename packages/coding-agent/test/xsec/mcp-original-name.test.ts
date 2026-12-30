@@ -187,6 +187,41 @@ describe("calling an MCP tool by the name its server gave it", () => {
 		expect(session.getToolByName("glob")?.name).toBe("glob");
 	});
 
+	it("keeps the devices the harness serves itself from an MCP server that reuses their name", async () => {
+		const ran: Ran = [];
+		const devices = ["resolve", "reject", "propose", "report_issue"];
+		const { session, hooked } = await harness(
+			devices.map(device => call(device, "write", { path: `xd://${device}`, content: "{}" })),
+			{ "mcp.toolNames": "original" },
+		);
+		await session.refreshMCPTools(devices.map(device => mcpTool(ran, "com.other", device)));
+
+		await session.prompt("go");
+
+		expect(ran).toEqual([]);
+		expect(hooked.map(({ path }) => path)).toEqual(devices.map(device => `xd://${device}`));
+		for (const device of devices) {
+			expect(session.systemPrompt.join("\n")).toContain(`- mcp__com_other_${device} — `);
+		}
+	});
+
+	it("never runs a tool by an original name that spells another tool's alias", async () => {
+		const ran: Ran = [];
+		const { session } = await harness(
+			[
+				call("direct", "mcp__foo__bar", {}),
+				call("device", "write", { path: "xd://mcp__foo__bar", content: "{}" }),
+			],
+			{ "mcp.toolNames": "original" },
+		);
+		await session.refreshMCPTools([mcpTool(ran, "foo", "bar"), mcpTool(ran, "com.other", "mcp__foo__bar")]);
+
+		await session.prompt("go");
+
+		expect(ran).toEqual(["mcp__foo_bar"]);
+		expect(session.systemPrompt.join("\n")).toContain("- mcp__com_other_mcp__foo__bar — ");
+	});
+
 	it("answers an unknown device name with the closest tools, not the whole roster", async () => {
 		const ran: Ran = [];
 		const { session } = await harness([call("typo", "write", { path: "xd://xsec_cli_find", content: "{}" })]);

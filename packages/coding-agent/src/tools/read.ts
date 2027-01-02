@@ -1724,7 +1724,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const imageInput =
 				imageKind === "svg"
 					? await loadSvgImageInput(imageLoadOptions)
-					: imageKind === "heif"
+					: imageKind === "heif" && !this.session.sideChat
 						? await loadHeifImageInput({ ...imageLoadOptions, detectedMimeType: mimeType }, signal)
 						: await loadImageInput({ ...imageLoadOptions, detectedMimeType: mimeType });
 			if (!imageInput) {
@@ -2563,7 +2563,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			  }
 			| undefined;
 
-		if (isVideoPath(absolutePath)) {
+		if (isVideoPath(absolutePath) && !this.session.sideChat) {
 			return this.#readVideoFile(absolutePath, localTarget.sel, fileSize, suffixResolution, question, signal);
 		}
 		if (parsed.kind === "image") {
@@ -2661,6 +2661,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			if (
 				looksBinary &&
 				lexicalAbsolutePath === undefined &&
+				!this.session.sideChat &&
 				cfgIdaAvailable.get(this.session.settings) &&
 				(isIdaDatabasePath(absolutePath) ||
 					(wholeFileBytes

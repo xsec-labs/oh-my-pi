@@ -170,6 +170,7 @@ import { mapPromptArguments } from "./mcp/prompt-args";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { projectOriginalMCPToolNames, renderOriginalMCPToolNames } from "./xsec/mcp-device-names";
 import { resolveMCPToolSpelling } from "./xsec/mcp-original-name";
+import { createSideChatTools, type SideChatToolFactory } from "./xsec/side-chat-tools";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
@@ -5239,6 +5240,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (tool instanceof Promise) throw new Error(`Advisor tool "${name}" must build synchronously`);
 			return tool;
 		};
+		// Side chats get their own read-only tools (xsec/side-chat-tools.ts).
+		const sideChatTools: SideChatToolFactory = onExecute =>
+			createSideChatTools(
+				{
+					toolSession: createAdvisorToolSession(),
+					build: buildAdvisorTool,
+					runner: extensionRunner,
+					agentId: resolvedAgentId,
+					sessionId: () => sessionManager.getSessionId?.() ?? null,
+				},
+				onExecute,
+			);
 		let advisorAvailableToolNames: string[] | undefined;
 		const advisorTools: AdvisorToolFactory = {
 			names: () => {
@@ -5429,6 +5442,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			accountPoolScope,
 			providerPromptCacheKeySource,
 			advisorTools,
+			sideChatTools,
 			// The advisor's bridge tools are wrapped for approval, but the wrapper
 			// reads the mode and per-tool policies only from the execute-time
 			// context — the primary bridge passes the same store.

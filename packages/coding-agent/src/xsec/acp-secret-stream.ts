@@ -286,6 +286,25 @@ export function restoreAcpText<T extends string | undefined>(owner: AcpSecretOwn
 	return obfuscator.deobfuscate(text) as T;
 }
 
+/** Restores model text streamed outside the session's events, such as a side chat's answer, one block at a time. */
+export function createAcpTextRestorer(owner: AcpSecretOwner): { push(delta: string): string; close(): string } {
+	const newBlock = (): OpenBlock => ({ kind: "text", head: "", tail: "", sent: 0 });
+	let block = newBlock();
+	return {
+		/** The restored text that can be shown now; a piece that a placeholder could still complete is held back. */
+		push(delta) {
+			const obfuscator = activeObfuscator(owner);
+			return obfuscator ? pushDelta(obfuscator, block, delta) : delta;
+		},
+		/** What the block still holds, as it ends. */
+		close() {
+			const rest = closeBlockText(activeObfuscator(owner), block);
+			block = newBlock();
+			return rest;
+		},
+	};
+}
+
 /** A session whose stored history is replayed to a client: its obfuscator, and the context its entries build. */
 export interface AcpReplaySession extends AcpSecretOwner {
 	readonly sessionManager: { buildSessionContext(): SessionContext };

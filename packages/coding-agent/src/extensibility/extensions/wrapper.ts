@@ -28,6 +28,7 @@ import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { hookSecretsOf, protectHookRevision, restoreCallArgs } from "../../xsec/secret-tool-hook";
+import { isSideChatCall } from "../../xsec/side-chat-ids";
 import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
@@ -343,7 +344,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 			}
 		}
-		if (!loopDispatchedToolCall) {
+		// Stream rules (TTSR) belong to the main conversation, so a side chat's calls skip them.
+		if (!loopDispatchedToolCall && !isSideChatCall(toolCallId)) {
 			// TTSR judges the placeholder form, as the loop does: its match excerpts can reach the model.
 			const preflight = await this.runner.runToolCallPreflightBefore?.(
 				toolCallId,
@@ -530,7 +532,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				details: undefined as TDetails,
 			};
 		}
-		if (!loopDispatchedToolCall) {
+		if (!loopDispatchedToolCall && !isSideChatCall(toolCallId)) {
 			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context);
 			if (postflight) result = postflight as AgentToolResult<TDetails, TParameters>;
 		}

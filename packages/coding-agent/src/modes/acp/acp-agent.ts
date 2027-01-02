@@ -1670,7 +1670,14 @@ export class AcpAgent implements Agent {
 	}
 
 	async extMethod(method: string, params: { [key: string]: unknown }): Promise<{ [key: string]: unknown }> {
-		if (isXsecExtMethod(method)) return handleXsecExtMethod(method, params, id => this.#getSessionRecord(id));
+		if (isXsecExtMethod(method)) {
+			return handleXsecExtMethod(
+				method,
+				params,
+				id => this.#getSessionRecord(id),
+				(m, p) => this.#connection.extNotification(m, p),
+			);
+		}
 		switch (method) {
 			case SPEECH_MODELS_LIST_METHOD:
 				return buildAcpSpeechModelsCatalog();

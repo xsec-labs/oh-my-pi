@@ -45,8 +45,11 @@ export function sessionResolveContext(
 		settings: session.settings,
 		signal: options.signal,
 		sessionFile: session.getSessionFile() ?? undefined,
-		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
-		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
+		// A side chat reads the full record (history://current/full) whatever the setting, as it only reads.
+		experimentalContextManagement:
+			session.sideChat === true || cfgCompactionExperimentalContextManagement.get(session.settings) === true,
+		getSessionBranch: () =>
+			session.sideChat ? session.sessionManager!.getBranch() : getExperimentalContextSession(session).getBranch(),
 		sessionId: session.sessionManager?.getSessionId?.() ?? session.getSessionId?.() ?? undefined,
 		agentRegistry: session.agentRegistry,
 		localProtocolOptions: contextLocalProtocolOptions(session),

@@ -40,6 +40,11 @@ export type QueuedSubagentFrame =
 			error?: string;
 	  };
 
+/** The host's reason, when its stop is what aborted `signal`. */
+export function hostAbortReason(signal: AbortSignal): string | undefined {
+	return signal.reason instanceof Error && signal.reason.message === XSEC_STOP_REASON ? XSEC_STOP_REASON : undefined;
+}
+
 /** Whether the host asked to see and control subagents. */
 export function subagentsEnabled(): boolean {
 	return $flag("PI_ACP_SUBAGENTS");

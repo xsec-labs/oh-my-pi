@@ -125,7 +125,7 @@ import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-r
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
-import { HostStopBinding, isHostConversation, XSEC_STOP_REASON } from "../xsec/subagent-control";
+import { HostStopBinding, hostAbortReason, isHostConversation, XSEC_STOP_REASON } from "../xsec/subagent-control";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
@@ -4592,6 +4592,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 	// Check if already aborted
 	if (signal?.aborted) {
+		const cancelled = hostAbortReason(signal) ?? "Cancelled before start";
 		return {
 			index,
 			id,
@@ -4602,16 +4603,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			description: options.description,
 			exitCode: 1,
 			output: "",
-			stderr: "Cancelled before start",
+			stderr: cancelled,
 			truncated: false,
 			durationMs: 0,
 			tokens: 0,
 			requests: 0,
 			modelOverride,
 			modelRole,
-			error: "Cancelled before start",
+			error: cancelled,
 			aborted: true,
-			abortReason: "Cancelled before start",
+			abortReason: cancelled,
 		};
 	}
 

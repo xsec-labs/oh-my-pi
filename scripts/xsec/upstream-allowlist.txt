@@ -82,7 +82,7 @@ packages/tui/src/tools/bash.ts 13 packages/tui/test/bash-*.test.ts
 packages/coding-agent/src/session/artifacts.ts 3 packages/coding-agent/test/artifacts-*.test.ts
 # createSubagentSettings in task/executor.ts sets rawSpill.enabled to false: a subagent runs in its own Bun Worker with its own budget maps, so its spill would not count against the session and total quotas. One line in the settings override.
 # It also ends a run the ACP host stopped instead of prompting it again, reports why it ended, and keeps a turn the host's user started out of the parent (src/xsec/subagent-control.ts). These sit in the run monitor and the wake-turn monitor, which only this file has.
-packages/coding-agent/src/task/executor.ts 39 packages/coding-agent/test/task-executor-*.test.ts packages/coding-agent/test/task/executor-*.test.ts
+packages/coding-agent/src/task/executor.ts 46 packages/coding-agent/test/task-executor-*.test.ts packages/coding-agent/test/task/executor-*.test.ts
 # session-manager.ts calls forgetRawSpillTotals (src/xsec/raw-spill.ts) in a finally block after the session artifacts are copied, so the next quota plan rescans the raw total the copy changed; it also calls beginRawSpillMove before moveTo moves the artifacts directory and finishRawSpillMove after it (in a finally), so a running raw spill whose file moved keeps its budget hold: an import, the two calls and the try/finally.
 packages/coding-agent/src/session/session-manager.ts 14 packages/coding-agent/test/session-manager-*.test.ts
 crates/pi-natives/src/pty.rs 43 packages/natives/test/native.test.ts

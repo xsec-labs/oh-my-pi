@@ -13770,7 +13770,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rather than missing context.
 	 */
 	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		const model = this.model;
+		const model = args.model ?? this.model;
 		if (!model) {
 			throw new Error("No active model on session");
 		}
@@ -13782,7 +13782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
-			if (this.model !== model) throw new Error("Active model changed during ephemeral turn; retry.");
+			if (!args.model && this.model !== model) throw new Error("Active model changed during ephemeral turn; retry.");
 			if (this.#sessionGeneration !== sessionGeneration) {
 				throw new Error("Active session changed during ephemeral turn; retry.");
 			}
@@ -13808,15 +13808,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 		// Images, those of earlier side turns too, get a prompt's handling: normalized
-		// for the model, and described by a vision model for a text-only one.
-		const promptImages = await this.#normalizeImagesForModel(args.promptImages);
-		const imageDescriptionNotice = promptImages?.length
-			? await this.#buildImageDescriptionNotice(promptImages, args.signal)
-			: undefined;
-		const history = args.history && (await this.#prepareSideHistory(args.history, args.signal));
+		// for the model, and described by a vision model for a text-only one. A side
+		// chat hands its images in already prepared (xsec/side-chat-images.ts).
+		const promptImages = args.toolLoop ? args.promptImages : await this.#normalizeImagesForModel(args.promptImages);
+		const imageDescriptionNotice =
+			!args.toolLoop && promptImages?.length
+				? await this.#buildImageDescriptionNotice(promptImages, args.signal)
+				: undefined;
+		const history =
+			args.history && (args.toolLoop ? args.history : await this.#prepareSideHistory(args.history, args.signal));
 		assertEphemeralTurnReady();
 		const cacheSessionId = this.sessionId;
-		const snapshot = this.#buildEphemeralSnapshot(
+		let snapshot = this.#buildEphemeralSnapshot(
 			args.promptText,
 			history,
 			promptImages,
@@ -13824,9 +13827,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			args.conversationKey,
 			args.toolLoop,
 		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
+		// An extension may rewrite a side chat's request, such as one that compresses the conversation.
+		let sideHeaders: Record<string, string> | undefined;
+		if (args.toolLoop && this.#extensionRunner?.hasHandlers("side_request")) {
+			const event = { type: "side_request" as const, sessionId: cacheSessionId, messages: snapshot };
+			({ messages: snapshot, headers: sideHeaders } = await this.#extensionRunner.emitSideRequest(event));
+		}
+		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages);
+		const sideContext = await this.agent.buildSideRequestContext(llmMessages, undefined, model);
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -13860,6 +13869,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sideSessionId = args.conversationKey
 			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
+		const thinkingLevel = args.model ? args.thinkingLevel : this.thinkingLevel;
 		const options = this.prepareSimpleStreamOptions(
 			{
 				apiKey: this.#modelRegistry.resolver(model, cacheSessionId),
@@ -13872,15 +13882,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				sessionId: sideSessionId,
 				// Request controls (OpenAI effort updates) still replay the main
 				// conversation's, so the side request keeps its cached prefix.
-				parentSessionId: cacheSessionId,
+				// Not for another model, which may not serve the main conversation's effort.
+				parentSessionId: model === this.model ? cacheSessionId : undefined,
 				promptCacheKey: this.getPromptCacheKeyForModel(model) ?? this.agent.sessionId,
 				preferWebsockets: resolveWebsocketPreference(this.settings, model),
 				providerSessionState: this.#providerSessionState,
-				reasoning: toReasoningEffort(this.thinkingLevel),
+				reasoning: toReasoningEffort(thinkingLevel),
 				minimizeEffort: args.minimizeEffort,
 				// Budget-thinking transports can raise explicit caps to make room for their
 				// default thinking budget. A side turn's cap is a hard resource boundary.
-				disableReasoning: shouldDisableReasoning(this.thinkingLevel) || cappedBudgetThinking,
+				disableReasoning: shouldDisableReasoning(thinkingLevel) || cappedBudgetThinking,
 				hideThinkingSummary: this.agent.hideThinkingSummary,
 				serviceTier: this.#models.effectiveServiceTier(model),
 				maxTokens: args.maxTokens,
@@ -13890,6 +13901,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 
 		if (args.tools === false) options.toolChoice = "none";
+		if (sideHeaders) options.headers = { ...options.headers, ...sideHeaders };
 
 		let providerReplyText = "";
 		let emittedReplyText = "";

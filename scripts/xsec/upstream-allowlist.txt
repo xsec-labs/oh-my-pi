@@ -30,7 +30,7 @@ packages/coding-agent/src/secrets/settings.ts 4 packages/coding-agent/test/secre
 packages/coding-agent/src/sdk.ts 49 packages/coding-agent/test/date-cwd-reminder.test.ts packages/coding-agent/test/secrets-*.test.ts packages/coding-agent/test/sdk-*.test.ts packages/coding-agent/test/sdk-session-isolation.test.ts
 packages/coding-agent/src/session/session-handoff.ts 4 packages/coding-agent/test/agent-session-handoff.test.ts
 # Subagent controls (src/xsec/subagent-control.ts): an import, marking the messages a host prompt starts or queues, and reporting a host stop from abort().
-packages/coding-agent/src/session/agent-session.ts 96 packages/coding-agent/test/agent-session-message-pipeline.test.ts packages/coding-agent/test/agent-session-side-state.test.ts packages/coding-agent/test/btw-*.test.ts packages/coding-agent/test/session-stop-continuation-recap.test.ts packages/coding-agent/test/extensions-runner.test.ts packages/coding-agent/test/title-generator.test.ts packages/coding-agent/test/title-drift-classifier.test.ts
+packages/coding-agent/src/session/agent-session.ts 136 packages/coding-agent/test/agent-session-message-pipeline.test.ts packages/coding-agent/test/agent-session-side-state.test.ts packages/coding-agent/test/btw-*.test.ts packages/coding-agent/test/session-stop-continuation-recap.test.ts packages/coding-agent/test/extensions-runner.test.ts packages/coding-agent/test/title-generator.test.ts packages/coding-agent/test/title-drift-classifier.test.ts
 packages/coding-agent/src/session/session-provider-boundary.ts 6 packages/coding-agent/test/agent-session-message-pipeline.test.ts packages/coding-agent/test/compaction-speculation.test.ts
 packages/coding-agent/src/session/session-maintenance.ts 4 packages/coding-agent/test/session-maintenance-compaction-cache-key.test.ts packages/coding-agent/test/compaction-speculation.test.ts
 packages/coding-agent/src/extensibility/extensions/wrapper.ts 12 packages/coding-agent/test/hook-tool-wrapper-input.test.ts packages/coding-agent/test/agent-session-acp-permission.test.ts packages/coding-agent/test/extensions-runner.test.ts
@@ -51,8 +51,8 @@ packages/coding-agent/test/tools/browser-open-options.test.ts 1 packages/coding-
 # pi.withdrawQueuedMessages lets an extension take back queued steer, follow-up and aside messages (src/xsec/withdraw-queued.ts): the API method, its runtime action, the hosts' one-line wiring and the aside queue's withdraw method.
 packages/coding-agent/src/session/irc-bridge.ts 8 packages/coding-agent/test/agent-session-aside-delivery.test.ts
 packages/coding-agent/src/extensibility/extensions/loader.ts 8 packages/coding-agent/test/extensions-runner.test.ts
-packages/coding-agent/src/extensibility/extensions/runner.ts 1 packages/coding-agent/test/extensions-runner.test.ts
-packages/coding-agent/src/extensibility/extensions/types.ts 5 packages/coding-agent/test/extensions-runner.test.ts
+packages/coding-agent/src/extensibility/extensions/runner.ts 10 packages/coding-agent/test/extensions-runner.test.ts
+packages/coding-agent/src/extensibility/extensions/types.ts 8 packages/coding-agent/test/extensions-runner.test.ts
 packages/coding-agent/src/modes/controllers/extension-ui-controller.ts 4 packages/coding-agent/test/extensions-runner.test.ts
 packages/coding-agent/src/modes/runtime-init.ts 1 packages/coding-agent/test/extensions-runner.test.ts
 # session.ts and session-transfer.ts call src/xsec/session-restore-secrets.ts and session-pack-secrets.ts for `omp session pack --restore-secrets`: an import, the option and its validation, the call and the report line.
@@ -64,7 +64,7 @@ packages/coding-agent/test/session-transfer-archive.test.ts 18 packages/coding-a
 packages/coding-agent/src/session/stream-guards.ts 13 packages/coding-agent/test/agent-session-tool-call-loop-guard.test.ts packages/coding-agent/test/advisor-tool-call-loop-guard.test.ts
 # The agent loop ends the run normally when the onTurnEnd hook returns { stop: true, message? }: the AgentTurnEndHook type, the hook result in emitTurnEnd, and the check after it, which appends the hook's closing message to the run so agent_end.messages carries it.
 packages/agent/src/agent-loop.ts 19 packages/agent/test/agent-loop.test.ts
-packages/agent/src/agent.ts 10 packages/agent/test/agent-loop.test.ts
+packages/agent/src/agent.ts 12 packages/agent/test/agent-loop.test.ts
 packages/agent/src/types.ts 14 packages/agent/test/agent-loop.test.ts
 # The thinking/prose loop guard (model.loopGuard.enabled) is off by default: the model's own output limit bounds a repeating stream, and the guard's near-duplicate check aborted long legitimate thinking with "Thinking loop detected". One default value; the tool-call loop guard (model.toolCallLoopGuard.*) stays on. test/xsec/thinking-loop-off.test.ts covers it.
 packages/coding-agent/src/session/settings.ts 4 packages/coding-agent/test/settings-stream-fn.test.ts packages/coding-agent/test/agent-session-tool-call-loop-guard.test.ts
@@ -98,7 +98,8 @@ packages/coding-agent/src/session/session-tools.ts 50 packages/coding-agent/test
 packages/coding-agent/src/eval/js/tool-bridge.ts 6 packages/coding-agent/test/agent-session-acp-permission.test.ts
 # Side chat (src/xsec/side-chat*.ts): agent-session.ts runs the read-only tool loop inside runEphemeralTurn, completes the snapshot's running tool calls, cancels side chats on a session transition and on dispose; sdk.ts builds their tools; acp-agent.ts passes the extension notifications on; wrapper.ts skips stream rules for their calls. A side chat's tool session (ToolSession.sideChat) reads history://current/full whatever the setting, and its read starts no IDA, video or HEIF decoder.
 # PromptOptions also carries the one flag that tells a subagent host user's message from the parent's.
-packages/coding-agent/src/session/agent-session-types.ts 8 packages/coding-agent/test/agent-session-side-state.test.ts packages/coding-agent/test/btw-*.test.ts packages/coding-agent/test/agent-session-message-pipeline.test.ts
+# A side chat may answer with its own model and thinking level (EphemeralTurnOptions, runEphemeralTurn and Agent.buildSideRequestContext take the model), and the side_request extension event (src/xsec/side-request.ts: types.ts declares it, runner.ts emits it) lets a compression component rewrite its request.
+packages/coding-agent/src/session/agent-session-types.ts 11 packages/coding-agent/test/agent-session-side-state.test.ts packages/coding-agent/test/btw-*.test.ts packages/coding-agent/test/agent-session-message-pipeline.test.ts
 packages/coding-agent/src/tools/index.ts 2 packages/coding-agent/test/tools/index.test.ts
 packages/coding-agent/src/tools/read.ts 5 packages/coding-agent/test/tools/read-*.test.ts packages/coding-agent/test/tools/ida-binary.test.ts
 packages/coding-agent/src/internal-urls/context.ts 7 packages/coding-agent/test/internal-urls/history-protocol.test.ts

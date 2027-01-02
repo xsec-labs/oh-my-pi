@@ -70,7 +70,7 @@ export function usageRequestNotification(
 	session: AgentSession,
 	message: AgentMessage,
 ): { method: typeof USAGE_REQUEST_METHOD; params: UsageRequestParams } | undefined {
-	return requestNotification("main", sessionId, session, message);
+	return requestNotification("main", sessionId, session, message, session.model?.contextWindow);
 }
 
 /**
@@ -81,8 +81,9 @@ export function sideUsageNotification(
 	sessionId: string,
 	session: AgentSession,
 	message: AgentMessage,
+	contextWindow: number | null | undefined,
 ): { method: typeof USAGE_REQUEST_METHOD; params: UsageRequestParams } | undefined {
-	return requestNotification("side", sessionId, session, message);
+	return requestNotification("side", sessionId, session, message, contextWindow);
 }
 
 function requestNotification(
@@ -90,6 +91,7 @@ function requestNotification(
 	sessionId: string,
 	session: AgentSession,
 	message: AgentMessage,
+	contextWindow: number | null | undefined,
 ): { method: typeof USAGE_REQUEST_METHOD; params: UsageRequestParams } | undefined {
 	if (message.role !== "assistant" || !usageRequestsEnabled()) return undefined;
 	const { usage } = message;
@@ -124,7 +126,6 @@ function requestNotification(
 			added: kind === "main" ? split.added : [],
 			reply: split.reply,
 		};
-		const contextWindow = session.model?.contextWindow;
 		if (contextWindow) params.contextWindow = contextWindow;
 		return { method: USAGE_REQUEST_METHOD, params };
 	} catch (error) {

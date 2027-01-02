@@ -1,3 +1,4 @@
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import type { AgentSession } from "../session/agent-session";
@@ -11,6 +12,7 @@ import {
 	type SideAskRequest,
 	type SideNotify,
 } from "./side-chat";
+import { SIDE_OPTIONS_METHOD, sideOptions } from "./side-chat-model";
 import type { SubagentHub } from "./subagents";
 import { buildContextComposition, COMPOSITION_SCHEMA_VERSION } from "./usage-composition";
 
@@ -28,6 +30,10 @@ const SUBAGENT_STOP_METHOD = "_xsec/subagent/stop";
 const JOB_LIST_METHOD = "_xsec/job/list";
 const JOB_OUTPUT_METHOD = "_xsec/job/output";
 const JOB_STOP_METHOD = "_xsec/job/stop";
+
+const MAX_QUESTION_IMAGES = 8;
+/** The question's own and its history's together. */
+const MAX_SIDE_IMAGES = 20;
 
 /**
  * Resolves an ACP session id to its live session and, for what the host asked for, its subagent and job hubs.
@@ -76,6 +82,8 @@ export async function handleXsecExtMethod(
 			return sideAsk(params, lookupSession, notify);
 		case SIDE_CANCEL_METHOD:
 			return sideCancel(params, lookupSession);
+		case SIDE_OPTIONS_METHOD:
+			return sideOptions(lookupSession(sessionIdParam(method, params)).session);
 		default:
 			throw RequestError.methodNotFound(method);
 	}
@@ -251,9 +259,38 @@ function sideAskRequest(params: ExtObject): SideAskRequest {
 			question: textParam(method, exchange, "question"),
 			quote: optionalTextParam(method, exchange, "quote"),
 			answer,
+			images: imagesParam(method, exchange),
 		};
 	});
-	return { sessionId, topicId, turnId, question, quote, history };
+	const images = imagesParam(method, params);
+	const total = history.reduce((sum, exchange) => sum + (exchange.images?.length ?? 0), images?.length ?? 0);
+	if (total > MAX_SIDE_IMAGES) {
+		throw RequestError.invalidParams({ method }, `at most ${MAX_SIDE_IMAGES} images per side chat request`);
+	}
+	const model = optionalTextParam(method, params, "model");
+	const thinking = optionalTextParam(method, params, "thinking");
+	return { sessionId, topicId, turnId, question, quote, history, model, thinking, images };
+}
+
+/** The `images` of one question: `{ data, mimeType }[]`, as a prompt's image blocks carry them. */
+function imagesParam(method: string, params: ExtObject): ImageContent[] | undefined {
+	const { images } = params;
+	if (images === undefined || images === null) return undefined;
+	if (!Array.isArray(images)) throw RequestError.invalidParams({ method }, "images must be an array");
+	if (images.length > MAX_QUESTION_IMAGES) {
+		throw RequestError.invalidParams({ method }, `at most ${MAX_QUESTION_IMAGES} images per question`);
+	}
+	return images.map(image => {
+		if (typeof image !== "object" || image === null) {
+			throw RequestError.invalidParams({ method }, "images must be objects");
+		}
+		const data = textParam(method, image as ExtObject, "data");
+		const mimeType = textParam(method, image as ExtObject, "mimeType");
+		if (!mimeType.startsWith("image/")) {
+			throw RequestError.invalidParams({ method }, "mimeType must be an image type");
+		}
+		return { type: "image", data, mimeType };
+	});
 }
 
 function textParam(method: string, params: ExtObject, name: string): string {

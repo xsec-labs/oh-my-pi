@@ -116,6 +116,7 @@ import type {
 	UserPythonEvent,
 	UserPythonEventResult,
 } from "./types";
+import { runSideRequestHandlers, type SideRequestEvent, type SideRequestEventResult } from "../../xsec/side-request";
 
 import {
 	cfgExtensionAssistantTextRenderers,
@@ -2484,6 +2485,14 @@ export class ExtensionRunner {
 		if (currentText !== text) transformed.text = currentText;
 		if (currentImages !== images) transformed.images = currentImages;
 		return transformed;
+	}
+
+	/** `side_request` (xsec/side-request.ts). Unlike other events, a handler that fails fails the request. */
+	async emitSideRequest(event: SideRequestEvent): Promise<Required<SideRequestEventResult>> {
+		const ctx = this.createContext();
+		return runSideRequestHandlers(event, this.extensions, (handler, next, ext, onFailure) =>
+			this.#runHandlerWithTimeout(handler, next, ctx, ext, extensionHandlerTimeoutMs, onFailure),
+		);
 	}
 
 	async emitContext(messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]> {

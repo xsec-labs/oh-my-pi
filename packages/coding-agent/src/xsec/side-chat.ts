@@ -2,19 +2,21 @@
  * Side chats over ACP: questions asked beside the main conversation, answered in the same process while the
  * main turn runs, without touching it.
  *
- * - `_xsec/session/side/ask` `{ sessionId, topicId, turnId, question, quote?, history }` returns `{}` once the
- *   question is taken. The answer comes as `_xsec/session/side/update` notifications:
+ * - `_xsec/session/side/ask` `{ sessionId, topicId, turnId, question, quote?, history, model?, thinking?,
+ *   images? }` returns `{}` once the question is taken. `model` and `thinking` are the side chat's own
+ *   (side-chat-model.ts); without them it follows the main conversation. `images` is `{ data, mimeType }[]`,
+ *   which `history` entries may carry too. The answer comes as `_xsec/session/side/update` notifications:
  *   `{ sessionId, topicId, turnId, seq, event }` with `seq` from 1 and `event` one of
  *   `{ type: "text", delta }`, `{ type: "step", id, tool, target, status }` and
- *   `{ type: "end", status, text, error?, errorKind? }`. Every accepted question gets exactly one `end`, and
- *   nothing after it.
+ *   `{ type: "end", status, text, model, error?, errorKind? }`, `model` being the one that answered. Every
+ *   accepted question gets exactly one `end`, and nothing after it.
  * - `_xsec/session/side/cancel` `{ sessionId, topicId }` returns `{ cancelled }`.
  *
  * The engine keeps nothing: the client stores a topic's earlier turns and sends them as `history` each time.
  * Closing or switching the session cancels its side chats.
  */
 import { type AgentTool, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, Model, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message, Model, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { schemaDefinesProperty, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { prompt, truncate } from "@oh-my-pi/pi-utils";
@@ -33,6 +35,8 @@ import sideReminder from "./side-chat-reminder.md" with { type: "text" };
 import toolUnavailableTemplate from "./side-chat-tool-unavailable.md" with { type: "text" };
 import { type EphemeralToolLoop, SideRequestError } from "./side-chat-loop";
 import { SIDE_CALL_PREFIX } from "./side-chat-ids";
+import { prepareSideImages, type SideImages } from "./side-chat-images";
+import { modelValue, resolveSideModel, type SideModelChoice } from "./side-chat-model";
 import { refusesSideArguments } from "./side-chat-tools";
 import { sideUsageNotification } from "./usage-request";
 
@@ -53,7 +57,7 @@ type StepStatus = "running" | "done" | "refused" | "error";
 type SideEvent =
 	| { type: "text"; delta: string }
 	| { type: "step"; id: string; tool: string; target: string; status: StepStatus }
-	| { type: "end"; status: EndStatus; text: string; error?: string; errorKind?: "context_overflow" };
+	| { type: "end"; status: EndStatus; text: string; model: string; error?: string; errorKind?: "context_overflow" };
 
 interface SideQuestion {
 	question: string;
@@ -62,6 +66,7 @@ interface SideQuestion {
 
 interface SideExchange extends SideQuestion {
 	answer: string;
+	images?: ImageContent[];
 }
 
 export interface SideAskRequest extends SideQuestion {
@@ -69,6 +74,9 @@ export interface SideAskRequest extends SideQuestion {
 	topicId: string;
 	turnId: string;
 	history: SideExchange[];
+	model?: string;
+	thinking?: string;
+	images?: ImageContent[];
 }
 
 interface SideState {
@@ -103,6 +111,8 @@ class SideTurn {
 		readonly session: AgentSession,
 		readonly request: SideAskRequest,
 		readonly notify: SideNotify,
+		/** The model that answers, as ACP writes it. */
+		readonly model: string,
 	) {
 		this.#restorer = createAcpTextRestorer(session);
 	}
@@ -149,6 +159,7 @@ class SideTurn {
 			type: "end",
 			status,
 			text: this.#text,
+			model: this.model,
 			...(error === undefined ? {} : { error }),
 			...(errorKind ? { errorKind } : {}),
 		});
@@ -174,9 +185,23 @@ export function askSide(session: AgentSession, request: SideAskRequest, notify: 
 	if (asks.size >= MAX_ASKS_PER_SESSION) {
 		throw RequestError.invalidParams(context, `at most ${MAX_ASKS_PER_SESSION} side chats can answer at once`);
 	}
-	const turn = new SideTurn(session, request, notify);
+	// Without a model, a level or images of its own the question follows the main conversation, and fails if
+	// that changes model before the answer ends. Otherwise it keeps the model it was prepared for.
+	const ownModel =
+		request.model !== undefined ||
+		request.thinking !== undefined ||
+		!!request.images?.length ||
+		request.history.some(exchange => exchange.images?.length);
+	let choice: SideModelChoice | undefined;
+	try {
+		if (ownModel) choice = resolveSideModel(session, request);
+	} catch (error) {
+		throw RequestError.invalidParams(context, errorText(error));
+	}
+	const model = choice?.model ?? session.model;
+	const turn = new SideTurn(session, request, notify, modelValue(model));
 	asks.set(request.topicId, turn);
-	void answer(turn, session.model);
+	void answer(turn, model, choice);
 }
 
 /** Cancels the topic's question. False when it has none. */
@@ -192,22 +217,38 @@ export function cancelSideChats(session: AgentSession): void {
 	for (const turn of states.get(session)?.asks.values() ?? []) turn.cancel();
 }
 
-async function answer(turn: SideTurn, model: Model): Promise<void> {
-	const { session, request } = turn;
-	try {
-		await session.runEphemeralTurn({
-			promptText: renderQuestion(request),
-			history: historyMessages(request.history, model),
-			signal: turn.abort.signal,
-			toolLoop: sideToolLoop(turn),
-			onUsage: message => {
-				const notification = sideUsageNotification(request.sessionId, session, message);
-				if (notification) turn.send(notification.method, notification.params);
-			},
+async function answer(turn: SideTurn, model: Model, choice: SideModelChoice | undefined): Promise<void> {
+	const { session, request, abort } = turn;
+	const report = (message: AssistantMessage, contextWindow: number | null | undefined) => {
+		const notification = sideUsageNotification(request.sessionId, session, message, contextWindow);
+		if (notification) turn.send(notification.method, notification.params);
+	};
+	const prepare = (images: ImageContent[] | undefined) =>
+		prepareSideImages(session, model, images, abort.signal, reply => {
+			const vision = session
+				.getAvailableModels()
+				.find(candidate => candidate.provider === reply.provider && candidate.id === reply.model);
+			report(reply, vision?.contextWindow);
 		});
-		turn.end(turn.abort.signal.aborted ? "cancelled" : "complete");
+	try {
+		const asked = await prepare(request.images);
+		const history: Message[] = [];
+		for (const exchange of request.history) {
+			history.push(...historyMessages(exchange, await prepare(exchange.images), model));
+		}
+		await session.runEphemeralTurn({
+			promptText: renderQuestion(request, asked.descriptions),
+			promptImages: asked.images.length > 0 ? asked.images : undefined,
+			history,
+			model: choice?.model,
+			thinkingLevel: choice?.thinkingLevel,
+			signal: abort.signal,
+			toolLoop: sideToolLoop(turn),
+			onUsage: message => report(message, model.contextWindow),
+		});
+		turn.end(abort.signal.aborted ? "cancelled" : "complete");
 	} catch (error) {
-		if (turn.abort.signal.aborted) {
+		if (abort.signal.aborted) {
 			turn.end("cancelled");
 			return;
 		}
@@ -217,41 +258,41 @@ async function answer(turn: SideTurn, model: Model): Promise<void> {
 	}
 }
 
-function renderQuestion({ question, quote }: SideQuestion): string {
-	return prompt.render(questionTemplate, { question, quote });
+function renderQuestion({ question, quote }: SideQuestion, imageDescriptions?: string[]): string {
+	return prompt.render(questionTemplate, {
+		question,
+		quote,
+		imageDescriptions: imageDescriptions?.length ? imageDescriptions : undefined,
+	});
 }
 
-/** The topic's earlier turns as messages. Their answers carry no usage: they are not billed again. */
-function historyMessages(history: SideExchange[], model: Model): Message[] {
-	const messages: Message[] = [];
-	for (const exchange of history) {
-		messages.push({
-			role: "user",
-			content: [{ type: "text", text: renderQuestion(exchange) }],
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
-		if (!exchange.answer) continue;
-		const answer: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: exchange.answer }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
-		messages.push(answer);
-	}
-	return messages;
+/** One of the topic's earlier turns as messages. Its answer carries no usage: it is not billed again. */
+function historyMessages(exchange: SideExchange, images: SideImages, model: Model): Message[] {
+	const question: Message = {
+		role: "user",
+		content: [{ type: "text", text: renderQuestion(exchange, images.descriptions) }, ...images.images],
+		attribution: "agent",
+		timestamp: Date.now(),
+	};
+	if (!exchange.answer) return [question];
+	const answer: AssistantMessage = {
+		role: "assistant",
+		content: [{ type: "text", text: exchange.answer }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+	return [question, answer];
 }
 
 function sideToolLoop(turn: SideTurn): EphemeralToolLoop {

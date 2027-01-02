@@ -40,6 +40,7 @@ import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { isIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
+import { hostStopReason, trackTaskSpawn } from "../xsec/subagent-control";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, type ResolvedSpawnPolicy, resolveSpawnPolicy } from "./spawn-policy";
 import { isBundledSeance, seanceTaskGuidance, seanceTaskSchemaFields, validateSeanceParams } from "./seance";
@@ -1011,6 +1012,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		);
 	}
 
+	#trackForHost(run: SpawnRun, toolCallId: string, params: TaskParams, id: string | undefined): void {
+		trackTaskSpawn(this.session, run, {
+			toolCallId,
+			id,
+			params,
+			defaultAgent: this.#defaultAgent(),
+			assignment: spawnAssignment(params),
+		});
+	}
+
 	/**
 	 * Start a streamed item's run ahead of dispatch. Preflight and execution
 	 * mode mirror dispatch exactly; refuses (undefined) whenever dispatch would
@@ -1626,6 +1637,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId,
 					detached: true,
 				}));
+				this.#trackForHost(activeRun, toolCallId, spawnParams, agentId);
 				activeRun.attach({
 					signal: runSignal,
 					onUpdate: forwardSyncProgress,
@@ -1653,7 +1665,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
 					onSettled?.(true);
-					throw new Error("Aborted before execution");
+					throw new Error(hostStopReason(activeRun) ?? "Aborted before execution");
 				}
 				try {
 					markRunning();
@@ -1773,6 +1785,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId: spawn.preAllocatedId,
 					detached: false,
 				});
+			this.#trackForHost(run, toolCallId, spawnParamsFor(params, spawn.item, defaultAgent), run.identity.agentId);
 			run.attach({ signal, onUpdate });
 			return await run.result;
 		}
@@ -1851,6 +1864,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						agentId: spawn.preAllocatedId,
 						detached: false,
 					});
+				this.#trackForHost(run, toolCallId, spawnParamsFor(params, spawn.item, defaultAgent), run.identity.agentId);
 				run.attach({
 					signal: workerSignal,
 					onUpdate: onItemProgress

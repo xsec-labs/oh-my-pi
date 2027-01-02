@@ -234,6 +234,7 @@ import { withdrawQueuedCustomMessages as withdrawQueued } from "../xsec/withdraw
 import { cancelSideChats } from "../xsec/side-chat";
 import { runEphemeralToolLoop } from "../xsec/side-chat-loop";
 import { RunningToolCalls, type SideChatToolFactory } from "../xsec/side-chat-tools";
+import { hostPromptQueued, markHostMessage, notifyHostStop } from "../xsec/subagent-control";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
@@ -8936,6 +8937,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.userInitiated ?? !options?.synthetic) this.#noteUserTurn();
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
+		const onPromptQueued = hostPromptQueued(options);
 
 		// If streaming, queue via steer()/followUp()/aside based on option
 		if (this.isStreaming) {
@@ -8956,7 +8958,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				prependMessages: prependNotices,
 				rawText: typedText,
-				onPromptQueued: options?.onPromptQueued,
+				onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
 			});
@@ -9035,7 +9037,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					descriptionNotice: imageDescriptionNotice,
 				},
 				onPromptAdmitted: onPromptQueuedAdmitted,
-				onPromptQueued: options?.onPromptQueued,
+				onPromptQueued,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -9059,6 +9061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					userInitiated: options?.userInitiated === true ? true : undefined,
 				}
 			: { role: "user" as const, content: userContent, attribution: promptAttribution, timestamp: submittedAt };
+		if (options?.hostConversation) markHostMessage(message);
 
 		const preludeMessages: AgentMessage[] = [];
 		if (eagerTodoPrelude) {
@@ -12285,6 +12288,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
 			this.agent.abort(options?.reason);
+			notifyHostStop(this, options?.reason);
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();

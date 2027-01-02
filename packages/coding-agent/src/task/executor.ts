@@ -125,6 +125,7 @@ import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-r
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
+import { HostStopBinding, hostAbortReason, isHostConversation, XSEC_STOP_REASON } from "../xsec/subagent-control";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
@@ -1403,6 +1404,7 @@ interface SubagentRunMonitor {
 	/** Whether the (attempted) abort counts as a cancelled run rather than an internal failure. */
 	isAbortedRun(): boolean;
 	requestAbort(reason: AbortReason): void;
+	readonly hostStop: HostStopBinding;
 	failWithError(message: string): void;
 	abortActiveSession(): Promise<void>;
 	waitForActiveSessionAbort(): Promise<void>;
@@ -1673,7 +1675,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		}, maxRuntimeMs);
 	}
 
+	// A host stop aborts the session itself; the run ends with it instead of prompting again.
+	const hostStop = new HostStopBinding(
+		() => !abortSent && !resolved,
+		() => requestAbort("signal"),
+	);
+
 	const resolveSignalAbortReason = (): string => {
+		if (hostStop.stopped) return XSEC_STOP_REASON;
 		if (signal?.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON) return "Async job manager shutdown";
 		const reason = signal?.reason;
 		if (reason instanceof Error) {
@@ -2470,6 +2479,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			budgetLimitExceeded ||
 			abortReason === undefined,
 		requestAbort,
+		hostStop,
 		failWithError,
 		abortActiveSession,
 		waitForActiveSessionAbort,
@@ -2477,6 +2487,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		resolveAbortReasonText,
 		setActiveSession: session => {
 			activeSession = session;
+			hostStop.bind(session);
 			publishAdvisorState(session);
 			if (session && completionProbe && !completionProbeStarted) {
 				completionProbeStarted = true;
@@ -2501,6 +2512,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		takeActiveSession: () => {
 			const session = activeSession;
 			activeSession = null;
+			hostStop.bind(null);
 			return session;
 		},
 		attach,
@@ -3182,6 +3194,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		status: progress.status as "completed" | "failed" | "aborted",
 		sessionFile: args.sessionFile,
 		index,
+		error: finalAbortReason ?? done.error,
 	};
 	emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
 
@@ -3473,6 +3486,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// a job, before the ref goes idle.
 		const ownerId = AgentRegistry.global().get(id)?.parentId;
 		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
+		// A turn an ACP host's user started is theirs: the parent gets it only by steering into it.
+		const hostConversation = isHostConversation(records);
+		// Only a message_end from the agent loop proves a queued parent steer
+		// entered this turn. Receipt alone cannot claim a peer's earlier answer.
+		let ownerPrompted = false;
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
@@ -3480,7 +3498,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
 		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
 		const registerWakeJob = (): void => {
-			if (wakeJob) return;
+			if (wakeJob || (hostConversation && !ownerPrompted)) return;
 			const manager = session.asyncJobManager;
 			if (!ownerId || !manager) return;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
@@ -3557,9 +3575,6 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
 		if (ownerWoken) registerWakeJob();
-		// Only a message_end from the agent loop proves the queued parent steer
-		// entered this turn. Receipt alone cannot claim a peer's earlier answer.
-		let ownerPrompted = false;
 		const unsubscribeParentSteer = session.subscribe(event => {
 			if (event.type !== "message_end" || !session.isParentIrcSteer(event.message)) return;
 			ownerPrompted = true;
@@ -3580,7 +3595,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";
 			const aborted =
-				runtimeLimitExceeded || budgetExceeded || (lastAssistant?.stopReason === "aborted" && !yielded);
+				runtimeLimitExceeded ||
+				budgetExceeded ||
+				((lastAssistant?.stopReason === "aborted" || turnMonitor.hostStop.stopped) && !yielded);
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected
@@ -3636,7 +3653,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					modelOverride: options.modelOverride,
 					modelRole: options.modelRole,
 					structured: options.structured,
-					outputSchema: options.outputSchema,
+					// A chat reply owes no structured result.
+					outputSchema: hostConversation && !yielded ? undefined : options.outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					outputSchemaSource: options.outputSchemaSource,
 					artifactsDir: options.artifactsDir,
@@ -3645,7 +3663,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					parentToolCallId: options.parentToolCallId,
 					detached: true,
 					followUpTurn: true,
-					publishMessageResult: ownerWoken || ownerPrompted || userPrompted,
+					publishMessageResult: ownerWoken || ownerPrompted || (userPrompted && !hostConversation),
 					// A cancelled wake job must not replace the accepted result.
 					signal: jobCancel.signal,
 					sessionFile,
@@ -3661,7 +3679,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// A focused-user result can complete without a registered wake job;
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
-					(userPrompted || ownerPrompted) && options.structured === false && result?.outputPath !== undefined;
+					((userPrompted && !hostConversation) || ownerPrompted) &&
+					options.structured === false &&
+					result?.outputPath !== undefined;
 				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
@@ -4572,6 +4592,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 	// Check if already aborted
 	if (signal?.aborted) {
+		const cancelled = hostAbortReason(signal) ?? "Cancelled before start";
 		return {
 			index,
 			id,
@@ -4582,16 +4603,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			description: options.description,
 			exitCode: 1,
 			output: "",
-			stderr: "Cancelled before start",
+			stderr: cancelled,
 			truncated: false,
 			durationMs: 0,
 			tokens: 0,
 			requests: 0,
 			modelOverride,
 			modelRole,
-			error: "Cancelled before start",
+			error: cancelled,
 			aborted: true,
-			abortReason: "Cancelled before start",
+			abortReason: cancelled,
 		};
 	}
 

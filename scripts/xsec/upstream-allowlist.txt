@@ -17,16 +17,19 @@ packages/coding-agent/src/mcp/tool-bridge.ts 2 packages/coding-agent/test/mcp*.t
 # acp-agent.ts also calls src/xsec/acp-fast-mode.ts for the Fast option: an import, _meta, the option and its config case.
 # It calls src/xsec/acp-auto-title.ts too, to push a generated session title: an import, a record field and its unsubscribe.
 # It also calls src/xsec/usage-request.ts to send the per-request token notification (PI_ACP_USAGE_REQUESTS): an import, a type member and the message_end branch.
-packages/coding-agent/src/modes/acp/acp-agent.ts 60 packages/coding-agent/test/acp-*.test.ts
+# It also owns each session's subagent hub (src/xsec/subagents.ts): an import, a record field, creating it with the history replay it alone can do, disposing it, and passing the record to the _xsec/ dispatcher.
+packages/coding-agent/src/modes/acp/acp-agent.ts 71 packages/coding-agent/test/acp-*.test.ts
 # main.ts calls src/xsec/acp-auto-title.ts so an ACP host can opt in to session titles (PI_ACP_AUTO_TITLE), and calls src/xsec/handoff.ts to eagerly consume and unlink XSEC_OMP_HANDOFF_PATH at startup.
-packages/coding-agent/src/main.ts 12 packages/coding-agent/test/acp-lazy-startup.test.ts packages/coding-agent/test/main-headless-timing.test.ts
+# main.ts also gives an ACP session its subagent bus and wiring (src/xsec/subagents.ts, PI_ACP_SUBAGENTS): an import, the bus, the createSession option and one call.
+packages/coding-agent/src/main.ts 16 packages/coding-agent/test/acp-lazy-startup.test.ts packages/coding-agent/test/main-headless-timing.test.ts
 packages/coding-agent/src/secrets/index.ts 3 packages/coding-agent/test/secrets-obfuscator.test.ts packages/coding-agent/test/secrets-prefilter.test.ts
 packages/coding-agent/src/secrets/obfuscator.ts 40 packages/coding-agent/test/secrets-obfuscator.test.ts packages/coding-agent/test/secrets-fast-paths.test.ts packages/coding-agent/test/secrets-prefilter.test.ts
 packages/coding-agent/src/secrets/placeholder.ts 6 packages/coding-agent/test/secrets-obfuscator.test.ts packages/coding-agent/test/secrets-prefilter.test.ts
 packages/coding-agent/src/secrets/settings.ts 4 packages/coding-agent/test/secrets-obfuscator.test.ts
 packages/coding-agent/src/sdk.ts 49 packages/coding-agent/test/date-cwd-reminder.test.ts packages/coding-agent/test/secrets-*.test.ts packages/coding-agent/test/sdk-*.test.ts packages/coding-agent/test/sdk-session-isolation.test.ts
 packages/coding-agent/src/session/session-handoff.ts 4 packages/coding-agent/test/agent-session-handoff.test.ts
-packages/coding-agent/src/session/agent-session.ts 88 packages/coding-agent/test/agent-session-message-pipeline.test.ts packages/coding-agent/test/agent-session-side-state.test.ts packages/coding-agent/test/btw-*.test.ts packages/coding-agent/test/session-stop-continuation-recap.test.ts packages/coding-agent/test/extensions-runner.test.ts packages/coding-agent/test/title-generator.test.ts packages/coding-agent/test/title-drift-classifier.test.ts
+# Subagent controls (src/xsec/subagent-control.ts): an import, marking the messages a host prompt starts or queues, and reporting a host stop from abort().
+packages/coding-agent/src/session/agent-session.ts 96 packages/coding-agent/test/agent-session-message-pipeline.test.ts packages/coding-agent/test/agent-session-side-state.test.ts packages/coding-agent/test/btw-*.test.ts packages/coding-agent/test/session-stop-continuation-recap.test.ts packages/coding-agent/test/extensions-runner.test.ts packages/coding-agent/test/title-generator.test.ts packages/coding-agent/test/title-drift-classifier.test.ts
 packages/coding-agent/src/session/session-provider-boundary.ts 6 packages/coding-agent/test/agent-session-message-pipeline.test.ts packages/coding-agent/test/compaction-speculation.test.ts
 packages/coding-agent/src/session/session-maintenance.ts 4 packages/coding-agent/test/session-maintenance-compaction-cache-key.test.ts packages/coding-agent/test/compaction-speculation.test.ts
 packages/coding-agent/src/extensibility/extensions/wrapper.ts 12 packages/coding-agent/test/hook-tool-wrapper-input.test.ts packages/coding-agent/test/agent-session-acp-permission.test.ts packages/coding-agent/test/extensions-runner.test.ts
@@ -78,7 +81,8 @@ packages/tui/src/tools/bash.ts 13 packages/tui/test/bash-*.test.ts
 # A resumed session's raw spill ids start above the ids already in its raw/ folder (xsec/raw-spill.ts highestRawSpillId), so a new spill never reuses a file name. One import and one line in scanExistingIds.
 packages/coding-agent/src/session/artifacts.ts 3 packages/coding-agent/test/artifacts-*.test.ts
 # createSubagentSettings in task/executor.ts sets rawSpill.enabled to false: a subagent runs in its own Bun Worker with its own budget maps, so its spill would not count against the session and total quotas. One line in the settings override.
-packages/coding-agent/src/task/executor.ts 3 packages/coding-agent/test/task-executor-*.test.ts
+# It also ends a run the ACP host stopped instead of prompting it again, reports why it ended, and keeps a turn the host's user started out of the parent (src/xsec/subagent-control.ts). These sit in the run monitor and the wake-turn monitor, which only this file has.
+packages/coding-agent/src/task/executor.ts 46 packages/coding-agent/test/task-executor-*.test.ts packages/coding-agent/test/task/executor-*.test.ts
 # session-manager.ts calls forgetRawSpillTotals (src/xsec/raw-spill.ts) in a finally block after the session artifacts are copied, so the next quota plan rescans the raw total the copy changed; it also calls beginRawSpillMove before moveTo moves the artifacts directory and finishRawSpillMove after it (in a finally), so a running raw spill whose file moved keeps its budget hold: an import, the two calls and the try/finally.
 packages/coding-agent/src/session/session-manager.ts 14 packages/coding-agent/test/session-manager-*.test.ts
 crates/pi-natives/src/pty.rs 43 packages/natives/test/native.test.ts
@@ -92,7 +96,14 @@ packages/coding-agent/src/tools/xdev.ts 60 packages/coding-agent/test/write-xdev
 packages/coding-agent/src/session/session-tools.ts 50 packages/coding-agent/test/agent-session-tool-rebuild-skip.test.ts packages/coding-agent/test/agent-session-acp-permission.test.ts packages/coding-agent/test/sdk-mcp-instructions.test.ts packages/coding-agent/test/rpc-mcp-discovery.test.ts
 packages/coding-agent/src/eval/js/tool-bridge.ts 6 packages/coding-agent/test/agent-session-acp-permission.test.ts
 # Side chat (src/xsec/side-chat*.ts): agent-session.ts runs the read-only tool loop inside runEphemeralTurn, completes the snapshot's running tool calls, cancels side chats on a session transition and on dispose; sdk.ts builds their tools; acp-agent.ts passes the extension notifications on; wrapper.ts skips stream rules for their calls. A side chat's tool session (ToolSession.sideChat) reads history://current/full whatever the setting, and its read starts no IDA, video or HEIF decoder.
-packages/coding-agent/src/session/agent-session-types.ts 6 packages/coding-agent/test/agent-session-side-state.test.ts packages/coding-agent/test/btw-*.test.ts
+# PromptOptions also carries the one flag that tells a subagent host user's message from the parent's.
+packages/coding-agent/src/session/agent-session-types.ts 8 packages/coding-agent/test/agent-session-side-state.test.ts packages/coding-agent/test/btw-*.test.ts packages/coding-agent/test/agent-session-message-pipeline.test.ts
 packages/coding-agent/src/tools/index.ts 2 packages/coding-agent/test/tools/index.test.ts
 packages/coding-agent/src/tools/read.ts 5 packages/coding-agent/test/tools/read-*.test.ts packages/coding-agent/test/tools/ida-binary.test.ts
 packages/coding-agent/src/internal-urls/context.ts 7 packages/coding-agent/test/internal-urls/history-protocol.test.ts
+# Subagent controls (src/xsec/subagents.ts, src/xsec/subagent-control.ts).
+# The task tool announces each adopted spawn, so the host can list and stop one that still waits for a permit; SpawnRun.stop aborts it and keeps what it retained.
+packages/coding-agent/src/task/index.ts 16 packages/coding-agent/test/task/task-spawn.test.ts
+packages/coding-agent/src/task/spawn-run.ts 5 packages/coding-agent/test/task/spawn-run.test.ts
+# loadSessionMessagesReadOnly can keep the history before a compaction, which a subagent's transcript shows.
+packages/coding-agent/src/session/session-loader.ts 6 packages/coding-agent/test/session-loader-*.test.ts packages/coding-agent/test/session/session-loader-*.test.ts

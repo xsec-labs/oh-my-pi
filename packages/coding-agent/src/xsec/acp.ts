@@ -10,6 +10,7 @@ import {
 	type SideAskRequest,
 	type SideNotify,
 } from "./side-chat";
+import type { SubagentHub } from "./subagents";
 import { buildContextComposition, COMPOSITION_SCHEMA_VERSION } from "./usage-composition";
 
 export * from "./acp-continue";
@@ -18,9 +19,17 @@ const SESSION_CAPABILITIES_METHOD = "_xsec/session/capabilities";
 const SESSION_GOAL_GET_METHOD = "_xsec/session/goal/get";
 const SESSION_GOAL_CONTROL_METHOD = "_xsec/session/goal/control";
 const CONTEXT_SNAPSHOT_METHOD = "_xsec/context/snapshot";
+const SUBAGENT_LIST_METHOD = "_xsec/subagent/list";
+const SUBAGENT_WATCH_METHOD = "_xsec/subagent/watch";
+const SUBAGENT_UNWATCH_METHOD = "_xsec/subagent/unwatch";
+const SUBAGENT_MESSAGE_METHOD = "_xsec/subagent/message";
+const SUBAGENT_STOP_METHOD = "_xsec/subagent/stop";
 
-/** Resolves an ACP session id to its live session. Throws ACP's not-found error for an unknown id. */
-type SessionLookup = (sessionId: string) => AgentSession;
+/**
+ * Resolves an ACP session id to its live session and, when the host asked for subagents, their hub.
+ * Throws ACP's not-found error for an unknown id.
+ */
+type SessionLookup = (sessionId: string) => { session: AgentSession; subagents?: SubagentHub };
 
 /** Extension request params and results are JSON objects. */
 type ExtObject = { [key: string]: unknown };
@@ -49,6 +58,12 @@ export async function handleXsecExtMethod(
 			return await sessionGoalControl(params, lookupSession);
 		case CONTEXT_SNAPSHOT_METHOD:
 			return contextSnapshot(params, lookupSession);
+		case SUBAGENT_LIST_METHOD:
+		case SUBAGENT_WATCH_METHOD:
+		case SUBAGENT_UNWATCH_METHOD:
+		case SUBAGENT_MESSAGE_METHOD:
+		case SUBAGENT_STOP_METHOD:
+			return await subagentMethod(method, params, lookupSession);
 		case SIDE_ASK_METHOD:
 			return sideAsk(params, lookupSession, notify);
 		case SIDE_CANCEL_METHOD:
@@ -73,13 +88,45 @@ function sessionIdParam(method: string, params: ExtObject): string {
 	return sessionId;
 }
 
+function stringParam(method: string, params: ExtObject, name: string): string {
+	const value = params[name];
+	if (typeof value !== "string" || value.length === 0) {
+		throw RequestError.invalidParams({ method }, `${name} must be a non-empty string`);
+	}
+	return value;
+}
+
+/** `_xsec/subagent/*`, see `subagents.ts`. Without the host's opt-in the methods do not exist. */
+async function subagentMethod(method: string, params: ExtObject, lookup: SessionLookup): Promise<ExtObject> {
+	const hub = lookup(sessionIdParam(method, params)).subagents;
+	if (!hub) throw RequestError.methodNotFound(method);
+	switch (method) {
+		case SUBAGENT_LIST_METHOD:
+			return { agents: await hub.list() };
+		case SUBAGENT_WATCH_METHOD:
+			return { watchId: await hub.watch(stringParam(method, params, "agentId")) };
+		case SUBAGENT_UNWATCH_METHOD:
+			hub.unwatch(stringParam(method, params, "watchId"));
+			return {};
+		case SUBAGENT_MESSAGE_METHOD:
+			await hub.message(
+				stringParam(method, params, "agentId"),
+				stringParam(method, params, "messageId"),
+				stringParam(method, params, "text"),
+			);
+			return { accepted: true };
+		default:
+			return { stopped: await hub.stop(stringParam(method, params, "agentId")) };
+	}
+}
+
 /**
  * Lists the tools the session has enabled: `getEnabledToolNames()` filtered over
  * `getAllToolInfos()`. `inputSchema` is the wire JSON Schema of each tool's parameters.
  * `ToolInfo` in this release carries no output schema or annotations, so the entries omit them.
  */
 function sessionCapabilities(params: ExtObject, lookupSession: SessionLookup): ExtObject {
-	const session = lookupSession(sessionIdParam(SESSION_CAPABILITIES_METHOD, params));
+	const { session } = lookupSession(sessionIdParam(SESSION_CAPABILITIES_METHOD, params));
 	const enabled = new Set(session.getEnabledToolNames());
 	const tools = session
 		.getAllToolInfos()
@@ -95,7 +142,7 @@ function sessionCapabilities(params: ExtObject, lookupSession: SessionLookup): E
 
 /** `{ goal }`: the session's goal as Desktop reads it, or null when the session has none. */
 async function sessionGoalGet(params: ExtObject, lookupSession: SessionLookup): Promise<ExtObject> {
-	const session = lookupSession(sessionIdParam(SESSION_GOAL_GET_METHOD, params));
+	const { session } = lookupSession(sessionIdParam(SESSION_GOAL_GET_METHOD, params));
 	return { goal: await readGoal(session) };
 }
 
@@ -107,7 +154,7 @@ async function sessionGoalGet(params: ExtObject, lookupSession: SessionLookup): 
 async function sessionGoalControl(params: ExtObject, lookupSession: SessionLookup): Promise<ExtObject> {
 	const sessionId = sessionIdParam(SESSION_GOAL_CONTROL_METHOD, params);
 	const request = goalControlRequest(params);
-	const session = lookupSession(sessionId);
+	const { session } = lookupSession(sessionId);
 	return { goal: await controlGoal(session, request) };
 }
 
@@ -135,7 +182,7 @@ function goalControlRequest(params: ExtObject): GoalControlRequest {
  * session has one; `composition.estimatedTokens` is the tokenizer's estimate of the same context.
  */
 function contextSnapshot(params: ExtObject, lookupSession: SessionLookup): ExtObject {
-	const session = lookupSession(sessionIdParam(CONTEXT_SNAPSHOT_METHOD, params));
+	const { session } = lookupSession(sessionIdParam(CONTEXT_SNAPSHOT_METHOD, params));
 	const usage = session.getContextUsage();
 	const model = session.model;
 	return {
@@ -150,14 +197,14 @@ function contextSnapshot(params: ExtObject, lookupSession: SessionLookup): ExtOb
 /** Takes a side chat question; the answer follows as `_xsec/session/side/update` notifications. */
 function sideAsk(params: ExtObject, lookupSession: SessionLookup, notify: SideNotify): ExtObject {
 	const request = sideAskRequest(params);
-	askSide(lookupSession(request.sessionId), request, notify);
+	askSide(lookupSession(request.sessionId).session, request, notify);
 	return {};
 }
 
 function sideCancel(params: ExtObject, lookupSession: SessionLookup): ExtObject {
 	const sessionId = sessionIdParam(SIDE_CANCEL_METHOD, params);
 	const topicId = textParam(SIDE_CANCEL_METHOD, params, "topicId");
-	return { cancelled: cancelSide(lookupSession(sessionId), topicId) };
+	return { cancelled: cancelSide(lookupSession(sessionId).session, topicId) };
 }
 
 function sideAskRequest(params: ExtObject): SideAskRequest {

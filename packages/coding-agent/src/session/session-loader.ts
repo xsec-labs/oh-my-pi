@@ -736,11 +736,11 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
  * Read-only transcript view of a session file: load entries, migrate to the
  * current version, resolve blob refs, and build the display transcript along
  * the persisted leaf path (last entry). Uses transcript mode (collapsed to the
- * latest compaction) so failed/aborted tail turns stay visible, unlike the
+ * latest compaction unless `full`) so failed/aborted tail turns stay visible, unlike the
  * provider-context builder which drops them. Does NOT create a writer or take
  * the session lock — safe to call against a file another session is writing.
  */
-export async function loadSessionMessagesReadOnly(filePath: string): Promise<AgentMessage[]> {
+export async function loadSessionMessagesReadOnly(filePath: string, full = false): Promise<AgentMessage[]> {
 	const entries = await loadEntriesFromFile(filePath);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);
@@ -749,7 +749,7 @@ export async function loadSessionMessagesReadOnly(filePath: string): Promise<Age
 	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
 	const { messages } = buildSessionContext(sessionEntries, undefined, undefined, {
 		transcript: true,
-		collapseCompactedHistory: true,
+		collapseCompactedHistory: !full,
 		resolveFrameData: data => lazyImageDataSync(blobs, data),
 	});
 	// A collapsed summary carries the remote-compaction replacement history for

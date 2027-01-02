@@ -124,6 +124,11 @@ export class SpawnRun {
 		}
 	}
 
+	/** Abort an adopted run for the user; unlike {@link discard}, what it retained stays. */
+	stop(reason: string): void {
+		this.#controller.abort(new Error(reason));
+	}
+
 	/** Abort an unadopted run and drop anything it retained; nothing ever consumes its result. */
 	discard(reason: string): void {
 		this.#discarded = true;

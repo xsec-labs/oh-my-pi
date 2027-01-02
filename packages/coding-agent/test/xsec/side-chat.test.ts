@@ -155,7 +155,7 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
 		changed = Promise.withResolvers<void>();
 	};
 	const call = (method: string, params: Record<string, unknown>) =>
-		handleXsecExtMethod(method, params, () => session, notify);
+		handleXsecExtMethod(method, params, () => ({ session }), notify);
 	let turns = 0;
 	return {
 		session,

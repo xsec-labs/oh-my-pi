@@ -2,6 +2,14 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import type { AgentSession } from "../session/agent-session";
 import { type GoalControlRequest, controlGoal, isGoalControlAction, readGoal } from "./goal";
+import {
+	askSide,
+	cancelSide,
+	SIDE_ASK_METHOD,
+	SIDE_CANCEL_METHOD,
+	type SideAskRequest,
+	type SideNotify,
+} from "./side-chat";
 import { buildContextComposition, COMPOSITION_SCHEMA_VERSION } from "./usage-composition";
 
 export * from "./acp-continue";
@@ -30,6 +38,7 @@ export async function handleXsecExtMethod(
 	method: string,
 	params: ExtObject,
 	lookupSession: SessionLookup,
+	notify: SideNotify,
 ): Promise<ExtObject> {
 	switch (method) {
 		case SESSION_CAPABILITIES_METHOD:
@@ -40,6 +49,10 @@ export async function handleXsecExtMethod(
 			return await sessionGoalControl(params, lookupSession);
 		case CONTEXT_SNAPSHOT_METHOD:
 			return contextSnapshot(params, lookupSession);
+		case SIDE_ASK_METHOD:
+			return sideAsk(params, lookupSession, notify);
+		case SIDE_CANCEL_METHOD:
+			return sideCancel(params, lookupSession);
 		default:
 			throw RequestError.methodNotFound(method);
 	}
@@ -132,4 +145,56 @@ function contextSnapshot(params: ExtObject, lookupSession: SessionLookup): ExtOb
 		usedTokens: usage?.tokens ?? null,
 		composition: buildContextComposition(session),
 	};
+}
+
+/** Takes a side chat question; the answer follows as `_xsec/session/side/update` notifications. */
+function sideAsk(params: ExtObject, lookupSession: SessionLookup, notify: SideNotify): ExtObject {
+	const request = sideAskRequest(params);
+	askSide(lookupSession(request.sessionId), request, notify);
+	return {};
+}
+
+function sideCancel(params: ExtObject, lookupSession: SessionLookup): ExtObject {
+	const sessionId = sessionIdParam(SIDE_CANCEL_METHOD, params);
+	const topicId = textParam(SIDE_CANCEL_METHOD, params, "topicId");
+	return { cancelled: cancelSide(lookupSession(sessionId), topicId) };
+}
+
+function sideAskRequest(params: ExtObject): SideAskRequest {
+	const method = SIDE_ASK_METHOD;
+	const sessionId = sessionIdParam(method, params);
+	const topicId = textParam(method, params, "topicId");
+	const turnId = textParam(method, params, "turnId");
+	const question = textParam(method, params, "question");
+	const quote = optionalTextParam(method, params, "quote");
+	if (!Array.isArray(params.history)) throw RequestError.invalidParams({ method }, "history must be an array");
+	const history = params.history.map(entry => {
+		if (typeof entry !== "object" || entry === null) {
+			throw RequestError.invalidParams({ method }, "history entries must be objects");
+		}
+		const exchange = entry as ExtObject;
+		const { answer } = exchange;
+		if (typeof answer !== "string") throw RequestError.invalidParams({ method }, "answer must be a string");
+		return {
+			question: textParam(method, exchange, "question"),
+			quote: optionalTextParam(method, exchange, "quote"),
+			answer,
+		};
+	});
+	return { sessionId, topicId, turnId, question, quote, history };
+}
+
+function textParam(method: string, params: ExtObject, name: string): string {
+	const value = params[name];
+	if (typeof value !== "string" || value.length === 0) {
+		throw RequestError.invalidParams({ method }, `${name} must be a non-empty string`);
+	}
+	return value;
+}
+
+function optionalTextParam(method: string, params: ExtObject, name: string): string | undefined {
+	const value = params[name];
+	if (value === undefined || value === null || value === "") return undefined;
+	if (typeof value !== "string") throw RequestError.invalidParams({ method }, `${name} must be a string`);
+	return value;
 }

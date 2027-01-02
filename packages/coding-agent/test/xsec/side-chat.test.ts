@@ -632,6 +632,13 @@ describe("side chat model and images", () => {
 			'no thinking level "xhigh"',
 		);
 		await expect(h.ask("q", { images: new Array(9).fill(RED_PIXEL) })).rejects.toThrow("at most 8 images");
+		const full = { question: "q", answer: "a", images: new Array(8).fill(RED_PIXEL) };
+		await expect(h.ask("q", { history: [full, full], images: new Array(5).fill(RED_PIXEL) })).rejects.toThrow(
+			"at most 20 images",
+		);
+		await expect(h.ask("q", { images: [{ data: "aGk=", mimeType: "text/plain" }] })).rejects.toThrow(
+			"mimeType must be an image type",
+		);
 		expect(h.side).toHaveLength(0);
 		expect(h.updates).toHaveLength(0);
 	});
@@ -675,6 +682,40 @@ describe("side chat model and images", () => {
 		expect(h.side[0]!.options?.headers?.["x-side"]).toBeString();
 		expect(JSON.stringify(h.main[0]!.context.messages)).toContain("drop me");
 		expect(h.main[0]!.options?.headers?.["x-side"]).toBeUndefined();
+	});
+
+	it("hand side_request handlers copies, so editing one in place leaves the main conversation alone", async () => {
+		const h = await harness({
+			main: [{ content: ["main reply"] }, { content: ["main again"] }],
+			side: [say("ok")],
+			extension: pi => {
+				pi.on("side_request", event => {
+					for (const message of event.messages) {
+						if (message.role === "user") message.content = "edited in place";
+					}
+				});
+			},
+		});
+		await h.session.prompt("keep me");
+
+		await h.ask("q");
+		await h.ended();
+		await h.session.prompt("and again");
+
+		expect(JSON.stringify(h.main[1]!.context.messages)).not.toContain("edited in place");
+		expect(JSON.stringify(h.main[1]!.context.messages)).toContain("keep me");
+	});
+
+	it("fail the question, sending nothing, when images can neither be read nor described", async () => {
+		const h = await harness();
+		spyOn(h.session.modelRegistry, "getAvailable").mockReturnValue([]);
+
+		await h.ask("q", { images: [RED_PIXEL] });
+
+		const end = await h.ended();
+		expect(end.status).toBe("error");
+		expect(end.error).toContain("no vision model is available");
+		expect(h.side).toHaveLength(0);
 	});
 
 	it("fail the question, sending nothing, when a side_request handler throws", async () => {
@@ -804,6 +845,7 @@ describe("side chat usage", () => {
 			() => ({ content: [text], usage: { input: 10, output: 5 } });
 		const h = await harness({ side: [answers("red"), answers("still red")] });
 		spyOn(h.session.modelRegistry, "getAvailable").mockReturnValue([vision]);
+		const scratch = spyOn(fs, "mkdtemp");
 
 		await h.ask("what colour?", { images: [RED_PIXEL] });
 		await h.ended("topic", "turn-1");
@@ -811,6 +853,8 @@ describe("side chat usage", () => {
 		await h.ended("topic", "turn-2");
 
 		expect(vision.calls).toHaveLength(1);
+		expect(scratch).toHaveBeenCalledTimes(1);
+		await expect(fs.stat((await scratch.mock.results[0]!.value) as string)).rejects.toThrow("ENOENT");
 		expect(imageData(h.side[0]!.context)).toEqual([]);
 		expect(textOf(h.side[0]!.context.messages.at(-1)!)).toContain("<image>\na red pixel\n</image>");
 		expect(JSON.stringify(h.side[1]!.context.messages)).toContain("a red pixel");

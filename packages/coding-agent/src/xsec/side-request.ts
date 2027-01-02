@@ -15,7 +15,7 @@ export interface SideRequestEvent {
 	sessionId: string;
 	/**
 	 * What the request is about to carry: the main conversation, then the side chat's reminder, earlier turns
-	 * and question. The messages are the session's own: return a new array, and new objects for changed ones.
+	 * and question. They are copies, so nothing a handler does to them reaches the main conversation.
 	 */
 	messages: AgentMessage[];
 }
@@ -40,7 +40,14 @@ export async function runSideRequestHandlers(
 		onFailure: (kind: "timeout" | "error", message: string) => undefined,
 	) => Promise<unknown>,
 ): Promise<Required<SideRequestEventResult>> {
-	let { messages } = event;
+	// The session's own objects, so handlers get copies. One that cannot be cloned is passed as it is.
+	let messages = event.messages.map(message => {
+		try {
+			return structuredClone(message);
+		} catch {
+			return message;
+		}
+	});
 	let headers: Record<string, string> = {};
 	for (const ext of extensions) {
 		for (const handler of ext.handlers.get(event.type) ?? []) {

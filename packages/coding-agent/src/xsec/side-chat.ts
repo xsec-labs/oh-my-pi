@@ -264,6 +264,7 @@ function sideToolLoop(turn: SideTurn): EphemeralToolLoop {
 	};
 	return {
 		reminder: prompt.render(sideReminder, {}),
+		streamingReply: message => session.runningToolCalls.streamingReply(message),
 		prepareMessages: messages => session.runningToolCalls.complete(messages),
 		maxRounds: MAX_ROUNDS,
 		finalReminder: prompt.render(finalRoundReminder, {}),

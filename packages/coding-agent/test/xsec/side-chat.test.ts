@@ -19,9 +19,9 @@ import type { AuthStorage } from "../../src/session/auth-storage";
 import { SessionManager } from "../../src/session/session-manager";
 import sideChannelNoTools from "../../src/prompts/system/side-channel-no-tools.md" with { type: "text" };
 import { handleXsecExtMethod } from "../../src/xsec/acp";
-import { refusesSidePath } from "../../src/xsec/side-chat-tools";
+import { RunningToolCalls, refusesSidePath } from "../../src/xsec/side-chat-tools";
 import { usageRequestNotification } from "../../src/xsec/usage-request";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 interface SideEvent {
 	type: "text" | "step" | "end";
@@ -284,6 +284,59 @@ describe("side chat while the main turn runs a tool", () => {
 		await prompting;
 		expect(JSON.stringify(h.session.messages)).toContain("slow done");
 		expect(JSON.stringify(h.session.messages)).not.toContain("side answer");
+	});
+});
+
+describe("side chat while the main turn waits for approval", () => {
+	it("sees the whole command it is waiting on, which a plain side turn does not", async () => {
+		const gate = Promise.withResolvers<void>();
+		const waiting = Promise.withResolvers<void>();
+		const h = await harness({
+			main: [
+				{ content: ["I will delete it. ", toolCall("bash", { command: "echo WAITING-CMD" }, "b1")] },
+				{ content: ["fin"] },
+			],
+			side: [say("it wants to run echo"), say("plain")],
+			extension: pi => {
+				pi.on("tool_call", async () => {
+					waiting.resolve();
+					await gate.promise;
+					return { block: true, reason: "denied" };
+				});
+			},
+		});
+		const prompting = h.session.prompt("go");
+		await waiting.promise;
+
+		await h.ask("what are you waiting for?");
+		await h.ended();
+		await h.session.runEphemeralTurn({ promptText: "btw" });
+
+		const snapshot = JSON.stringify(h.side[0]!.context.messages);
+		expect(snapshot).toContain("WAITING-CMD");
+		expect(snapshot).toContain("I will delete it.");
+		expect(toolResults(h.side[0]!.context)[0]!.text).toContain("waiting for the user's approval");
+		expect(JSON.stringify(h.side[1]!.context.messages)).not.toContain("WAITING-CMD");
+
+		gate.resolve();
+		await prompting;
+	});
+
+	it("leaves out a call whose arguments are still being written", () => {
+		const calls = new RunningToolCalls();
+		const written = toolCall("bash", { command: "ls" }, "written");
+		const writing = toolCall("bash", { command: "rm -" }, "writing");
+		const reply = createAssistantMessage("");
+		reply.content = [written, writing];
+		expect(calls.streamingReply(reply)).toBeUndefined();
+
+		calls.observe({
+			type: "message_update",
+			message: reply,
+			assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: written, partial: reply },
+		});
+
+		expect(calls.streamingReply(reply)!.content).toEqual([written]);
 	});
 });
 

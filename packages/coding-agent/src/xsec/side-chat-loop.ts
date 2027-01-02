@@ -19,6 +19,8 @@ import type {
 export interface EphemeralToolLoop {
 	/** Replaces the "tools are NOT available" reminder of a plain side turn. */
 	reminder: string;
+	/** The streaming reply as the snapshot keeps it when it holds tool calls, else undefined. */
+	streamingReply(message: AgentMessage | undefined): AssistantMessage | undefined;
 	/** Completes the main conversation's snapshot, such as its tool calls that have no result yet. */
 	prepareMessages(messages: AgentMessage[]): AgentMessage[];
 	/** Rounds of tool calls before the model must answer. */

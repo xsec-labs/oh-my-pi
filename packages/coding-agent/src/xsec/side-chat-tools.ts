@@ -113,7 +113,8 @@ const RUNNING_OUTPUT_BYTES = 4096;
 
 interface RunningCall {
 	startedAt: number;
-	output?: string;
+	/** The latest partial result, read only when a side chat asks. */
+	partial?: unknown;
 	/** Set once the call ends, until its result is written into the history. */
 	result?: { content: ToolResultMessage["content"]; isError: boolean };
 }
@@ -127,20 +128,28 @@ function textOf(result: unknown): string {
 }
 
 /**
- * The main turn's tool calls that have started and have no result in the history yet. The history gets results
- * in call order, so a finished call can wait there behind a running one.
+ * The main turn's tool calls that have no result in the history yet: those its streaming reply has finished
+ * writing, and those that have started. The history gets results in call order, so a finished call can wait
+ * there behind a running one.
  */
 export class RunningToolCalls {
 	#calls = new Map<string, RunningCall>();
+	/** Calls of the streaming reply whose arguments are complete. */
+	#written = new Set<string>();
 
 	observe(event: AgentSessionEvent): void {
 		switch (event.type) {
+			case "message_update":
+				if (event.assistantMessageEvent.type === "toolcall_end") {
+					this.#written.add(event.assistantMessageEvent.toolCall.id);
+				}
+				break;
 			case "tool_execution_start":
 				this.#calls.set(event.toolCallId, { startedAt: Date.now() });
 				break;
 			case "tool_execution_update": {
 				const call = this.#calls.get(event.toolCallId);
-				if (call) call.output = textOf(event.partialResult);
+				if (call) call.partial = event.partialResult;
 				break;
 			}
 			case "tool_execution_end": {
@@ -153,11 +162,31 @@ export class RunningToolCalls {
 			}
 			case "message_end":
 				if (event.message.role === "toolResult") this.#calls.delete(event.message.toolCallId);
+				else if (event.message.role === "assistant") this.#written.clear();
 				break;
 			case "agent_end":
 				this.#calls.clear();
+				this.#written.clear();
 				break;
 		}
+	}
+
+	/**
+	 * The streaming reply as a snapshot keeps it once it holds finished tool calls, else undefined. The approval
+	 * gate waits before the reply ends, so the call the user is asked about is only here. Its blocks keep their
+	 * order, as a provider requires of thinking beside tool calls; a call still being written is left out.
+	 */
+	streamingReply(message: AgentMessage | undefined): AssistantMessage | undefined {
+		if (message?.role !== "assistant" || !Array.isArray(message.content)) return undefined;
+		const finished = (block: AssistantMessage["content"][number]) =>
+			block.type === "toolCall" && this.#written.has(block.id);
+		if (!message.content.some(finished)) return undefined;
+		const reply = {
+			...message,
+			content: message.content.filter(block => block.type !== "toolCall" || finished(block)),
+		};
+		markPerCallContextMessage(reply);
+		return reply;
 	}
 
 	/**
@@ -189,7 +218,7 @@ export class RunningToolCalls {
 				text: prompt.render(runningToolTemplate, {
 					running: known !== undefined,
 					elapsed: known ? formatDuration(Date.now() - known.startedAt) : "",
-					output: truncateTailBytes(known?.output ?? "", RUNNING_OUTPUT_BYTES).text,
+					output: truncateTailBytes(textOf(known?.partial), RUNNING_OUTPUT_BYTES).text,
 				}),
 			},
 		];

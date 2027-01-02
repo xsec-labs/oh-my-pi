@@ -14010,7 +14010,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): AgentMessage[] {
 		let messages = [...this.messages];
 		const streaming = this.agent.state.streamMessage;
-		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
+		const calling = toolLoop?.streamingReply(streaming ?? undefined);
+		if (calling) {
+			messages.push(calling);
+		} else if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
 			const preservedBlocks: AssistantMessage["content"] = [];
 			// Preserve thinking blocks: DeepSeek-class encoders replay them as
 			// `reasoning_content` and reject the request (HTTP 400) when the field

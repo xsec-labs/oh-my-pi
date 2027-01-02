@@ -17,8 +17,9 @@ packages/coding-agent/src/mcp/tool-bridge.ts 2 packages/coding-agent/test/mcp*.t
 # acp-agent.ts also calls src/xsec/acp-fast-mode.ts for the Fast option: an import, _meta, the option and its config case.
 # It calls src/xsec/acp-auto-title.ts too, to push a generated session title: an import, a record field and its unsubscribe.
 # It also calls src/xsec/usage-request.ts to send the per-request token notification (PI_ACP_USAGE_REQUESTS): an import, a type member and the message_end branch.
+# It owns each session's job hub (src/xsec/jobs.ts) the same way: an import, a record field, creating and disposing it.
 # It also owns each session's subagent hub (src/xsec/subagents.ts): an import, a record field, creating it with the history replay it alone can do, disposing it, and passing the record to the _xsec/ dispatcher.
-packages/coding-agent/src/modes/acp/acp-agent.ts 71 packages/coding-agent/test/acp-*.test.ts
+packages/coding-agent/src/modes/acp/acp-agent.ts 75 packages/coding-agent/test/acp-*.test.ts
 # main.ts calls src/xsec/acp-auto-title.ts so an ACP host can opt in to session titles (PI_ACP_AUTO_TITLE), and calls src/xsec/handoff.ts to eagerly consume and unlink XSEC_OMP_HANDOFF_PATH at startup.
 # main.ts also gives an ACP session its subagent bus and wiring (src/xsec/subagents.ts, PI_ACP_SUBAGENTS): an import, the bus, the createSession option and one call.
 packages/coding-agent/src/main.ts 16 packages/coding-agent/test/acp-lazy-startup.test.ts packages/coding-agent/test/main-headless-timing.test.ts
@@ -107,3 +108,5 @@ packages/coding-agent/src/task/index.ts 16 packages/coding-agent/test/task/task-
 packages/coding-agent/src/task/spawn-run.ts 5 packages/coding-agent/test/task/spawn-run.test.ts
 # loadSessionMessagesReadOnly can keep the history before a compaction, which a subagent's transcript shows.
 packages/coding-agent/src/session/session-loader.ts 6 packages/coding-agent/test/session-loader-*.test.ts packages/coding-agent/test/session/session-loader-*.test.ts
+# Background commands for an ACP host (src/xsec/jobs.ts): onJobListed reports a job joining the background listings, a subagent's or a worker thread's included, which no session event of the host's session does.
+packages/coding-agent/src/async/job-manager.ts 15 packages/coding-agent/test/async-job-manager.test.ts

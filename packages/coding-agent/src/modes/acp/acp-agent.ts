@@ -109,6 +109,7 @@ import { watchGeneratedTitle } from "../../xsec/acp-auto-title";
 import { buildFastConfigOption, FAST_CONFIG_ID, fastModeMeta, setFastModeOption } from "../../xsec/acp-fast-mode";
 import { restoreAcpSessionEvents, restoreAcpText, restoredSessionContext } from "../../xsec/acp-secret-stream";
 import { LateMcpReporter } from "../../xsec/mcp-late-status";
+import { createJobsHub, type JobsHub } from "../../xsec/jobs";
 import { createSubagentHub, type SubagentHub } from "../../xsec/subagents";
 import { usageRequestNotification, type USAGE_REQUEST_METHOD } from "../../xsec/usage-request";
 import { createAcpClientBridge } from "./acp-client-bridge";
@@ -406,6 +407,7 @@ type ManagedSessionRecord = {
 	lateMcpReporter: LateMcpReporter;
 	promptTurn: PromptTurnState | undefined;
 	subagents?: SubagentHub;
+	jobs?: JobsHub;
 	promptQueue: PromptQueueState;
 	// Cancellation carriers for client prompts accepted on the wire whose
 	// turn slot does not exist yet (queued behind another prompt or still
@@ -1990,6 +1992,7 @@ export class AcpAgent implements Agent {
 			(message, ...rest) =>
 				this.#messageToReplayNotifications(record.protocolSessionId, message as ReplayableMessage, ...rest),
 		);
+		record.jobs = createJobsHub(protocolSessionId, session, this.#connection);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		session.setClientBridge({
@@ -3606,6 +3609,7 @@ export class AcpAgent implements Agent {
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
 		record.subagents?.dispose();
+		record.jobs?.dispose();
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.titleUnsubscribe?.();

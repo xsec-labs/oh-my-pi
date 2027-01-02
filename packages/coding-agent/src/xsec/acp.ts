@@ -2,6 +2,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import type { AgentSession } from "../session/agent-session";
 import { type GoalControlRequest, controlGoal, isGoalControlAction, readGoal } from "./goal";
+import type { JobsHub } from "./jobs";
 import {
 	askSide,
 	cancelSide,
@@ -24,12 +25,15 @@ const SUBAGENT_WATCH_METHOD = "_xsec/subagent/watch";
 const SUBAGENT_UNWATCH_METHOD = "_xsec/subagent/unwatch";
 const SUBAGENT_MESSAGE_METHOD = "_xsec/subagent/message";
 const SUBAGENT_STOP_METHOD = "_xsec/subagent/stop";
+const JOB_LIST_METHOD = "_xsec/job/list";
+const JOB_OUTPUT_METHOD = "_xsec/job/output";
+const JOB_STOP_METHOD = "_xsec/job/stop";
 
 /**
- * Resolves an ACP session id to its live session and, when the host asked for subagents, their hub.
+ * Resolves an ACP session id to its live session and, for what the host asked for, its subagent and job hubs.
  * Throws ACP's not-found error for an unknown id.
  */
-type SessionLookup = (sessionId: string) => { session: AgentSession; subagents?: SubagentHub };
+type SessionLookup = (sessionId: string) => { session: AgentSession; subagents?: SubagentHub; jobs?: JobsHub };
 
 /** Extension request params and results are JSON objects. */
 type ExtObject = { [key: string]: unknown };
@@ -64,6 +68,10 @@ export async function handleXsecExtMethod(
 		case SUBAGENT_MESSAGE_METHOD:
 		case SUBAGENT_STOP_METHOD:
 			return await subagentMethod(method, params, lookupSession);
+		case JOB_LIST_METHOD:
+		case JOB_OUTPUT_METHOD:
+		case JOB_STOP_METHOD:
+			return jobMethod(method, params, lookupSession);
 		case SIDE_ASK_METHOD:
 			return sideAsk(params, lookupSession, notify);
 		case SIDE_CANCEL_METHOD:
@@ -117,6 +125,23 @@ async function subagentMethod(method: string, params: ExtObject, lookup: Session
 			return { accepted: true };
 		default:
 			return { stopped: await hub.stop(stringParam(method, params, "agentId")) };
+	}
+}
+
+/** `_xsec/job/*`, see `jobs.ts`. Without the host's opt-in the methods do not exist. */
+function jobMethod(method: string, params: ExtObject, lookup: SessionLookup): ExtObject {
+	const hub = lookup(sessionIdParam(method, params)).jobs;
+	if (!hub) throw RequestError.methodNotFound(method);
+	switch (method) {
+		case JOB_LIST_METHOD:
+			return { jobs: hub.list() };
+		case JOB_OUTPUT_METHOD: {
+			const output = hub.output(stringParam(method, params, "jobId"));
+			if (!output) throw RequestError.invalidParams({ method }, "jobId names no job of this session");
+			return { ...output };
+		}
+		default:
+			return { stopped: hub.stop(stringParam(method, params, "jobId")) };
 	}
 }
 

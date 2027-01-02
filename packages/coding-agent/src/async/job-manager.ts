@@ -438,6 +438,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Live widgets of this root's jobs; set by the root session when widgets are available. */
 	widgets: JobWidgetRegistry | undefined;
 	readonly #settleListeners = new Set<() => void>();
+	readonly #listedListeners = new Set<() => void>();
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -448,6 +449,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#settleListeners.add(listener);
 		return () => {
 			this.#settleListeners.delete(listener);
+		};
+	}
+
+	/**
+	 * Calls `listener` whenever a job joins the background listings: registered
+	 * as a background job, or promoted out of the foreground.
+	 * Returns the unsubscribe.
+	 */
+	onJobListed(listener: () => void): () => void {
+		this.#listedListeners.add(listener);
+		return () => {
+			this.#listedListeners.delete(listener);
 		};
 	}
 
@@ -604,6 +617,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		})();
 
 		this.#jobs.set(id, job);
+		if (!job.foreground) for (const listener of this.#listedListeners) listener();
 		return id;
 	}
 
@@ -699,6 +713,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (!job.foreground) return true;
 		job.foreground = undefined;
 		this.#suppressedDeliveries.delete(jobId);
+		for (const listener of this.#listedListeners) listener();
 		if (job.status === "completed" || job.status === "failed") {
 			this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 		}

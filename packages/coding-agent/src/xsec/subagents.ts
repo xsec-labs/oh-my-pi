@@ -370,6 +370,7 @@ export class SubagentHub {
 			.text()
 			.then(
 				text => {
+					if (!text.trim()) return;
 					const report = text.length > RESULT_MAX_CHARS ? `${text.slice(0, RESULT_MAX_CHARS)}…` : text;
 					agent.info.result = this.#restoreText(report);
 				},

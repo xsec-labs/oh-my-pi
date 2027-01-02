@@ -10,6 +10,7 @@ The repository is public. Never commit keys, account details or customer data: a
 | ---------------------- | ----------------------------------------------- | -------------------------------------------------------- |
 | `main`                 | Mirror of upstream `main`                       | Fast-forwarded by the sync job only                      |
 | `xsec` (default)       | An upstream release tag plus the fork's commits | Pull requests only; upstream is merged in, never rebased |
+| `xsec-18`              | The old line, only while `xsec` changes upstream line | Pull requests only; urgent fixes (see Old line)    |
 | `v<upstream>-xsec.<n>` | A fork release                                  | `<n>` counts fork releases on one upstream version       |
 
 Open pull requests against `xsec` in this repository. GitHub preselects upstream as the base of a pull request from a fork, so name the base explicitly.
@@ -37,7 +38,7 @@ Upstream's development rules in [AGENTS.md](../../AGENTS.md) apply to fork code 
 
 ## CI
 
-`.github/workflows/xsec-ci.yml` runs on pull requests to `xsec`, and on pushes to `xsec`, in two modes.
+`.github/workflows/xsec-ci.yml` runs on pull requests to `xsec` and `xsec-18`, and on pushes to them, in two modes.
 
 Every run:
 
@@ -63,11 +64,11 @@ CI and releases use GitHub-hosted runners only. Never attach a self-hosted runne
 
 ## Releases
 
-`.github/workflows/xsec-release.yml` builds the binaries XSec Desktop ships. Pushing a tag `v<upstream>-xsec.<n>` publishes a GitHub Release in this repository, once `tag_guard` has checked the tagged commit. Push a release tag only on a commit of `xsec` that has its own `xsec CI` push run, and only when that run is green. The merge commit that lands a pull request has such a run; a commit inside the pull request does not, so `tag_guard` refuses a tag on it. If the tag was pushed before that run finished, `tag_guard` refuses it too. Once the run is green, re-run the tag's workflow run from the Actions page; pushing the tag again is not needed. The release workflow does not run the tests again, and `tag_guard` checks the CI run, not the tests themselves.
+`.github/workflows/xsec-release.yml` builds the binaries XSec Desktop ships. Pushing a tag `v<upstream>-xsec.<n>` publishes a GitHub Release in this repository, once `tag_guard` has checked the tagged commit. Push a release tag only on a commit of `xsec` (or `xsec-18`) that has its own `xsec CI` push run, and only when that run is green. The merge commit that lands a pull request has such a run; a commit inside the pull request does not, so `tag_guard` refuses a tag on it. If the tag was pushed before that run finished, `tag_guard` refuses it too. Once the run is green, re-run the tag's workflow run from the Actions page; pushing the tag again is not needed. The release workflow does not run the tests again, and `tag_guard` checks the CI run, not the tests themselves.
 
 **Tag ruleset.** The repository has a tag ruleset, `xsec-release-tags`, for `v*-xsec.*`. It restricts creating, updating and deleting matching tags and blocks force pushes. Its bypass list holds the two accounts listed in the ruleset (the owner and the org account); see the ruleset in the repository settings. A ruleset cannot check a tag's branch or its CI run, so `tag_guard` does. Both run from the tagged commit, so a tag on a commit that changes the workflow or the script could skip the guard. A tag on a commit older than this workflow has no `tag_guard` job at all, so for such a tag the ruleset is the only check. The ruleset is what keeps anyone else from pushing such a tag. A manual run can create one only through `create_release_tag`, described under Manual release below.
 
-A manual run (`workflow_dispatch`) on any branch builds, smokes and checksums the same assets and publishes nothing. Its `omp-release-assets` artifact can be downloaded to check them. `tag_guard` runs on a manual run too, against the commit the run started on, so a run from a branch other than `xsec` shows that job as failed, as a tag there would. A manual run creates a tag only when `create_tag` is set, as described under Manual release.
+A manual run (`workflow_dispatch`) on any branch builds, smokes and checksums the same assets and publishes nothing. Its `omp-release-assets` artifact can be downloaded to check them. `tag_guard` runs on a manual run too, against the commit the run started on, so a run from a branch other than `xsec` or `xsec-18` shows that job as failed, as a tag there would. A manual run creates a tag only when `create_tag` is set, as described under Manual release.
 
 **Manual release.** A manual run with `create_tag` set creates the release tag itself. Give `commit` the full SHA of `xsec`'s head and `version` the tag, for example `v18.20.2-xsec.1`. `create_release_tag` runs only after `release_assets` and `tag_guard` pass, and it accepts only the commit the run started on: it fails unless `commit` is that SHA and `version` has the tag form. It then creates the tag with `RELEASE_TAG_TOKEN`, and the tag run publishes the release as described above.
 
@@ -77,13 +78,20 @@ A manual run (`workflow_dispatch`) on any branch builds, smokes and checksums th
 2. Optionally, add a required reviewer, so each release waits for one approval. Without one, anyone who can run this workflow on `xsec` can create a release tag for a commit that passed.
 3. Add the environment secret `RELEASE_TAG_TOKEN`: a fine-grained personal access token of the bypass account, with resource owner `xsec-labs`, the repository `oh-my-pi` only, and *Contents: Read and write*. Let it expire within 90 days, and renew it before then. Do not store it as a repository secret, which every workflow run on every branch can read.
 
-- `tag_guard`: runs `scripts/xsec/check-release-tag.ts` on the commit. It fetches `xsec`, requires the commit to be reachable from it, and requires the newest `xsec CI` push run on the commit to be completed and successful. The job reads only: its token needs `actions: read` to list the runs. `publish` waits for it.
+- `tag_guard`: runs `scripts/xsec/check-release-tag.ts` on the commit. It fetches `xsec` and, where it exists, `xsec-18`, requires the commit to be reachable from one of them, and requires the newest `xsec CI` push run on the commit, among those of the branches that contain it, to be completed and successful. The job reads only: its token needs `actions: read` to list the runs. `publish` waits for it.
 - `release_binary`: one job per target. Installs the target's prebuilt natives with `fetch-natives.ts`, builds with `bun run ci:release:build-binaries` (`RELEASE_TARGETS=<target>`), and signs the macOS binaries ad hoc with `scripts/ci-macos-sign.sh`.
 - `release_smoke`: runs each binary on its own platform with `--version` and `--smoke-test`. On macOS it also checks the code signature.
 - `release_assets`: writes `SHA256SUMS` and checks it against the binaries.
 - `publish` (tag pushes only): starts after `release_assets` and `tag_guard` pass. It creates the release as a draft with the five assets, then publishes it. It uses the workflow's own token, with `contents: write` on this job only, and no secrets. If a release already exists for the tag, the job stops; delete that release before publishing the tag again.
 
 **Publishing without the darwin-arm64 smoke job.** When a release run built all four binaries and only the darwin-arm64 smoke job did not run (GitHub assigned no macOS arm64 runner), `.github/workflows/xsec-release-publish.yml` publishes the tag. First run that binary by hand on a macOS arm64 machine: `codesign --verify --strict`, `--version`, `--smoke-test`, and `bun test --parallel=1 test/xsec/contract` with `XSEC_CONTRACT_OMP` naming it (keep `HOME` and `TMPDIR` in the system temporary directory, not under your home folder, or contract tests fail). Then run the workflow on `xsec` with the tag, the run id and the binary's SHA-256. It requires the tag to pass `tag_guard`'s check, the run to be finished, every other build and smoke job to have passed, and the darwin-arm64 smoke job never to have started. Run artifacts expire after two days; after that, run the release workflow again. Do not attach a self-hosted runner to this public repository to avoid this step.
+
+**Old line (`xsec-18`).** While `xsec` moves to a new upstream line, `xsec-18` keeps the previous one, so an urgent fix can still be released on it. The branch does not exist until it is needed.
+
+- Create it from a head of `xsec` that already accepts `xsec-18` in `check-release-tag.ts` and in the triggers of `xsec-ci.yml`: a tag run uses the workflow and the script of the tagged commit. The push that creates it starts an `xsec CI` run on that commit, and a tag on that commit waits for the run.
+- Change it by pull request only, and merge every fix into `xsec` too.
+- Release as on `xsec`, with the next `<n>` of its upstream version, by having a bypass account of the tag ruleset push the tag. `create_release_tag` cannot tag it: the `xsec-release` environment deploys from `xsec` only, and letting `xsec-18` deploy would give that branch the tag token. `xsec-release-publish.yml` still runs on `xsec` for a tag of either line.
+- The sync job never touches it.
 
 Release assets:
 

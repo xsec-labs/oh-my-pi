@@ -25,15 +25,24 @@ function run(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
 
 describe("decideRelease", () => {
 	test("allows a commit of xsec whose push run succeeded", () => {
-		expect(decideRelease({ sha: SHA, reachableFromXsec: true, runs: [run()] }).ok).toBe(true);
+		expect(decideRelease({ sha: SHA, branches: ["xsec"], runs: [run()] }).ok).toBe(true);
 	});
 
-	test("refuses a commit that xsec does not contain, even with a green run", () => {
-		expect(decideRelease({ sha: SHA, reachableFromXsec: false, runs: [run()] }).ok).toBe(false);
+	test("refuses a commit that no release branch contains, even with a green run", () => {
+		expect(decideRelease({ sha: SHA, branches: [], runs: [run()] }).ok).toBe(false);
+	});
+
+	test("allows a commit of the old line whose push run there succeeded", () => {
+		const old = run({ head_branch: "xsec-18" });
+		expect(decideRelease({ sha: SHA, branches: ["xsec-18"], runs: [old] }).ok).toBe(true);
+	});
+
+	test("does not count a run on a release branch that no longer contains the commit", () => {
+		expect(decideRelease({ sha: SHA, branches: ["xsec-18"], runs: [run()] }).ok).toBe(false);
 	});
 
 	test("refuses a commit that has no xsec CI push run", () => {
-		expect(decideRelease({ sha: SHA, reachableFromXsec: true, runs: [] }).ok).toBe(false);
+		expect(decideRelease({ sha: SHA, branches: ["xsec"], runs: [] }).ok).toBe(false);
 	});
 
 	const notCounted: [string, Partial<WorkflowRun>][] = [
@@ -43,31 +52,31 @@ describe("decideRelease", () => {
 		["another workflow", { path: ".github/workflows/xsec-release.yml" }],
 	];
 	test.each(notCounted)("does not count a run of %s as the commit's CI", (_label, override) => {
-		expect(decideRelease({ sha: SHA, reachableFromXsec: true, runs: [run(override)] }).ok).toBe(false);
+		expect(decideRelease({ sha: SHA, branches: ["xsec"], runs: [run(override)] }).ok).toBe(false);
 	});
 
 	test("refuses while the newest push run has not finished", () => {
 		const pending = run({ status: "in_progress", conclusion: null });
-		expect(decideRelease({ sha: SHA, reachableFromXsec: true, runs: [pending] }).ok).toBe(false);
+		expect(decideRelease({ sha: SHA, branches: ["xsec"], runs: [pending] }).ok).toBe(false);
 	});
 
 	test("refuses when the newest push run failed, even after an earlier success", () => {
 		const earlier = run({ id: 1, created_at: "2026-11-13T06:50:00Z" });
 		const newer = run({ id: 2, created_at: "2026-11-13T07:00:00Z", conclusion: "failure" });
-		expect(decideRelease({ sha: SHA, reachableFromXsec: true, runs: [earlier, newer] }).ok).toBe(false);
-		expect(decideRelease({ sha: SHA, reachableFromXsec: true, runs: [newer, earlier] }).ok).toBe(false);
+		expect(decideRelease({ sha: SHA, branches: ["xsec"], runs: [earlier, newer] }).ok).toBe(false);
+		expect(decideRelease({ sha: SHA, branches: ["xsec"], runs: [newer, earlier] }).ok).toBe(false);
 	});
 
 	test("allows a commit whose newest push run succeeded after an earlier failure", () => {
 		const earlier = run({ id: 1, created_at: "2026-11-13T06:50:00Z", conclusion: "failure" });
 		const newer = run({ id: 2, created_at: "2026-11-13T07:00:00Z" });
-		expect(decideRelease({ sha: SHA, reachableFromXsec: true, runs: [earlier, newer] }).ok).toBe(true);
-		expect(decideRelease({ sha: SHA, reachableFromXsec: true, runs: [newer, earlier] }).ok).toBe(true);
+		expect(decideRelease({ sha: SHA, branches: ["xsec"], runs: [earlier, newer] }).ok).toBe(true);
+		expect(decideRelease({ sha: SHA, branches: ["xsec"], runs: [newer, earlier] }).ok).toBe(true);
 	});
 });
 
 describe("listXsecCiRuns", () => {
-	test("asks GitHub for the push runs of the commit on xsec", async () => {
+	test("asks GitHub for the push runs of the commit on every branch", async () => {
 		let query = new URLSearchParams();
 		const server = Bun.serve({
 			port: 0,
@@ -85,7 +94,7 @@ describe("listXsecCiRuns", () => {
 			});
 			expect(runs).toEqual([run()]);
 			expect(query.get("head_sha")).toBe(SHA);
-			expect(query.get("branch")).toBe("xsec");
+			expect(query.has("branch")).toBe(false);
 			expect(query.get("event")).toBe("push");
 		} finally {
 			server.stop(true);
@@ -141,13 +150,13 @@ describe("checkReleaseCommit", () => {
 		return { repo, onXsec, offXsec };
 	}
 
-	/** Answers every runs query with a green push run for the commit it asks about. */
-	function serveGreenRuns() {
+	/** Answers every runs query with a green push run on `branch` for the commit it asks about. */
+	function serveGreenRuns(branch = "xsec") {
 		return Bun.serve({
 			port: 0,
 			fetch(request) {
 				const headSha = new URL(request.url).searchParams.get("head_sha") ?? "";
-				return Response.json({ total_count: 1, workflow_runs: [run({ head_sha: headSha })] });
+				return Response.json({ total_count: 1, workflow_runs: [run({ head_sha: headSha, head_branch: branch })] });
 			},
 		});
 	}
@@ -170,7 +179,26 @@ describe("checkReleaseCommit", () => {
 		}
 	});
 
-	test("refuses a green commit that xsec does not contain", async () => {
+	test("allows a commit that only the old line contains when its push run there succeeded", async () => {
+		const { repo, offXsec } = await cloneWithCommits();
+		await gitText(["update-ref", "refs/remotes/origin/xsec-18", offXsec], { cwd: repo });
+		const server = serveGreenRuns("xsec-18");
+		try {
+			const decision = await checkReleaseCommit({
+				commit: offXsec,
+				cwd: repo,
+				apiUrl: server.url.origin,
+				repository: "xsec-labs/oh-my-pi",
+				token: "test-token",
+			});
+			expect(decision.ok).toBe(true);
+		} finally {
+			server.stop(true);
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("refuses a green commit that no release branch contains", async () => {
 		const { repo, offXsec } = await cloneWithCommits();
 		const server = serveGreenRuns();
 		try {
@@ -182,7 +210,7 @@ describe("checkReleaseCommit", () => {
 				token: "test-token",
 			});
 			expect(decision.ok).toBe(false);
-			expect(decision.reason).toContain("not reachable from origin/xsec");
+			expect(decision.reason).toContain("not reachable from origin/xsec or origin/xsec-18");
 		} finally {
 			server.stop(true);
 			await fs.rm(repo, { recursive: true, force: true });

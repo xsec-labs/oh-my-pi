@@ -3,8 +3,8 @@ name: xsec CI
 # Checks for the xsec fork (see scripts/xsec/README.md).
 #
 # Upstream's own workflows are disabled in this repository: they need
-# upstream's runners and publishing secrets. Every pull request to `xsec` runs
-# the fork's checks, the fork's own tests, upstream's CLI smoke entry and the
+# upstream's runners and publishing secrets. Every pull request to `xsec` or to
+# the old line `xsec-18` runs the fork's checks, the fork's own tests, upstream's CLI smoke entry and the
 # upstream test files listed in upstream-allowlist.txt ("everyday" mode). Sync
 # pull requests (head `sync/*`) and manual runs (unless `full_suite` is false)
 # also run upstream's full pull-request suite, judged by run-full-suite.ts against
@@ -24,9 +24,9 @@ name: xsec CI
 
 on:
    pull_request:
-      branches: [xsec]
+      branches: [xsec, xsec-18]
    push:
-      branches: [xsec]
+      branches: [xsec, xsec-18]
    workflow_dispatch:
       inputs:
          compare_with:

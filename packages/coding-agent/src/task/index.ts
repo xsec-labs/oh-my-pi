@@ -40,7 +40,7 @@ import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { isIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
-import { trackSpawn } from "../xsec/subagent-control";
+import { hostStopReason, trackTaskSpawn } from "../xsec/subagent-control";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, type ResolvedSpawnPolicy, resolveSpawnPolicy } from "./spawn-policy";
 import { isBundledSeance, seanceTaskGuidance, seanceTaskSchemaFields, validateSeanceParams } from "./seance";
@@ -1012,20 +1012,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		);
 	}
 
-	/** Lets an ACP host list and stop an adopted spawn, also while it waits for a permit. */
-	#trackForHost(run: SpawnRun, toolCallId: string, params: TaskParams, agentId: string | undefined): void {
-		if (!agentId) return;
-		trackSpawn(
-			this.session.subagentEventBus,
-			{
-				id: agentId,
-				agent: params.agent?.trim() || this.#defaultAgent(),
-				assignment: spawnAssignment(params),
-				parentAgentId: this.session.getAgentId?.() ?? undefined,
-				parentToolCallId: toolCallId,
-			},
-			run,
-		);
+	#trackForHost(run: SpawnRun, toolCallId: string, params: TaskParams, id: string | undefined): void {
+		trackTaskSpawn(this.session, run, {
+			toolCallId,
+			id,
+			params,
+			defaultAgent: this.#defaultAgent(),
+			assignment: spawnAssignment(params),
+		});
 	}
 
 	/**
@@ -1671,8 +1665,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
 					onSettled?.(true);
-					// A user's stop of a queued spawn is what the parent must read.
-					throw new Error(activeRun.stopReason ?? "Aborted before execution");
+					throw new Error(hostStopReason(activeRun) ?? "Aborted before execution");
 				}
 				try {
 					markRunning();

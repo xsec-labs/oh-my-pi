@@ -405,7 +405,6 @@ type ManagedSessionRecord = {
 	// Late MCP state after session/new returned, bound by #configureMcpServers; see mcp-late-status.ts.
 	lateMcpReporter: LateMcpReporter;
 	promptTurn: PromptTurnState | undefined;
-	/** Follows the session's subagents when the host asked for them. */
 	subagents?: SubagentHub;
 	promptQueue: PromptQueueState;
 	// Cancellation carriers for client prompts accepted on the wire whose
@@ -1671,14 +1670,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async extMethod(method: string, params: { [key: string]: unknown }): Promise<{ [key: string]: unknown }> {
-		if (isXsecExtMethod(method)) {
-			return handleXsecExtMethod(
-				method,
-				params,
-				id => this.#getSessionRecord(id).session,
-				id => this.#getSessionRecord(id).subagents,
-			);
-		}
+		if (isXsecExtMethod(method)) return handleXsecExtMethod(method, params, id => this.#getSessionRecord(id));
 		switch (method) {
 			case SPEECH_MODELS_LIST_METHOD:
 				return buildAcpSpeechModelsCatalog();
@@ -1983,18 +1975,14 @@ export class AcpAgent implements Agent {
 		protocolSessionId = session.sessionId,
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
-		record.subagents = createSubagentHub(record.protocolSessionId, session, {
-			notify: (method, params) => this.#connection.extNotification(method, params),
-			replay: (message, cwd, replayedToolCallIds, replayedToolCallArgs) =>
-				this.#messageToReplayNotifications(
-					record.protocolSessionId,
-					message as ReplayableMessage,
-					cwd,
-					replayedToolCallIds,
-					replayedToolCallArgs,
-				),
-			resolveImageData: data => resolveImageDataSync(this.#blobs, data),
-		});
+		record.subagents = createSubagentHub(
+			protocolSessionId,
+			session,
+			this.#connection,
+			this.#blobs,
+			(message, ...rest) =>
+				this.#messageToReplayNotifications(record.protocolSessionId, message as ReplayableMessage, ...rest),
+		);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		session.setClientBridge({

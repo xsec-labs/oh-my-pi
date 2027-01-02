@@ -21,6 +21,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createSubagentHub, registerSubagentWiring, type SubagentInfo } from "@oh-my-pi/pi-coding-agent/xsec/subagents";
@@ -590,16 +591,15 @@ describe("_xsec/subagent", () => {
 		const sent: SessionUpdate[] = [];
 		const done = Promise.withResolvers<void>();
 		const historyDone = Promise.withResolvers<void>();
-		const hub = createSubagentHub("s", parent, {
-			notify: async (_method, params) => {
+		const connection = {
+			extNotification: async (_method: string, params: Record<string, unknown>) => {
 				const update = params.update as SessionUpdate | { historyDone: true };
 				if ("historyDone" in update) return historyDone.resolve();
 				sent.push(update);
 				if (sent.length === 2) done.resolve();
 			},
-			replay: () => [],
-			resolveImageData: data => data,
-		});
+		};
+		const hub = createSubagentHub("s", parent, connection, new BlobStore(root), () => []);
 		if (!hub) throw new Error("expected a hub");
 		cleanups.push(() => hub.dispose());
 		await hub.watch("Streaming");

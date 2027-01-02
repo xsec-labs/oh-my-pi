@@ -125,7 +125,7 @@ import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-r
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
-import { isHostConversation, onHostStop, XSEC_STOP_REASON } from "../xsec/subagent-control";
+import { HostStopBinding, isHostConversation, XSEC_STOP_REASON } from "../xsec/subagent-control";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
@@ -1404,8 +1404,7 @@ interface SubagentRunMonitor {
 	/** Whether the (attempted) abort counts as a cancelled run rather than an internal failure. */
 	isAbortedRun(): boolean;
 	requestAbort(reason: AbortReason): void;
-	/** Whether the ACP host stopped this run (`_xsec/subagent/stop`). */
-	hostStopped(): boolean;
+	readonly hostStop: HostStopBinding;
 	failWithError(message: string): void;
 	abortActiveSession(): Promise<void>;
 	waitForActiveSessionAbort(): Promise<void>;
@@ -1676,23 +1675,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		}, maxRuntimeMs);
 	}
 
-	// A host stop aborts the session itself; the hook ends the run with it, so the
-	// driver does not prompt the stopped agent again for a result.
-	let hostStopped = false;
-	let removeStopHook: (() => void) | undefined;
-	const bindStopHook = (session: AgentSession | null): void => {
-		removeStopHook?.();
-		removeStopHook = session
-			? onHostStop(session, () => {
-					if (abortSent || resolved) return;
-					hostStopped = true;
-					requestAbort("signal");
-				})
-			: undefined;
-	};
+	// A host stop aborts the session itself; the run ends with it instead of prompting again.
+	const hostStop = new HostStopBinding(
+		() => !abortSent && !resolved,
+		() => requestAbort("signal"),
+	);
 
 	const resolveSignalAbortReason = (): string => {
-		if (hostStopped) return XSEC_STOP_REASON;
+		if (hostStop.stopped) return XSEC_STOP_REASON;
 		if (signal?.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON) return "Async job manager shutdown";
 		const reason = signal?.reason;
 		if (reason instanceof Error) {
@@ -2489,7 +2479,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			budgetLimitExceeded ||
 			abortReason === undefined,
 		requestAbort,
-		hostStopped: () => hostStopped,
+		hostStop,
 		failWithError,
 		abortActiveSession,
 		waitForActiveSessionAbort,
@@ -2497,7 +2487,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		resolveAbortReasonText,
 		setActiveSession: session => {
 			activeSession = session;
-			bindStopHook(session);
+			hostStop.bind(session);
 			publishAdvisorState(session);
 			if (session && completionProbe && !completionProbeStarted) {
 				completionProbeStarted = true;
@@ -2522,7 +2512,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		takeActiveSession: () => {
 			const session = activeSession;
 			activeSession = null;
-			bindStopHook(null);
+			hostStop.bind(null);
 			return session;
 		},
 		attach,
@@ -3204,7 +3194,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		status: progress.status as "completed" | "failed" | "aborted",
 		sessionFile: args.sessionFile,
 		index,
-		// Why it did not complete, for an ACP host's agent list.
 		error: finalAbortReason ?? done.error,
 	};
 	emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
@@ -3497,8 +3486,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// a job, before the ref goes idle.
 		const ownerId = AgentRegistry.global().get(id)?.parentId;
 		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
-		// A turn the ACP host's user started is a conversation with that user: nothing
-		// of it reaches the parent unless the parent steers into it.
+		// A turn an ACP host's user started is theirs: the parent gets it only by steering into it.
 		const hostConversation = isHostConversation(records);
 		// Only a message_end from the agent loop proves a queued parent steer
 		// entered this turn. Receipt alone cannot claim a peer's earlier answer.
@@ -3609,7 +3597,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const aborted =
 				runtimeLimitExceeded ||
 				budgetExceeded ||
-				((lastAssistant?.stopReason === "aborted" || turnMonitor.hostStopped()) && !yielded);
+				((lastAssistant?.stopReason === "aborted" || turnMonitor.hostStop.stopped) && !yielded);
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected

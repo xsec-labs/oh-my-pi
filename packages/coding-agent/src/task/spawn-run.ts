@@ -56,7 +56,6 @@ export class SpawnRun {
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
-	#stopReason: string | undefined;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
 	 * source of its job widget; closed once the run settles.
@@ -102,11 +101,6 @@ export class SpawnRun {
 		void this.result.then(closeTools, closeTools);
 	}
 
-	/** The reason {@link SpawnRun.stop} was called with. */
-	get stopReason(): string | undefined {
-		return this.#stopReason;
-	}
-
 	/** Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. */
 	attach(owner: SpawnRunOwner): void {
 		const signal = owner.signal;
@@ -130,9 +124,8 @@ export class SpawnRun {
 		}
 	}
 
-	/** Abort the run because the user asked for it; an owner awaiting it gets `reason`. */
+	/** Abort an adopted run for the user; unlike {@link discard}, what it retained stays. */
 	stop(reason: string): void {
-		this.#stopReason = reason;
 		this.#controller.abort(new Error(reason));
 	}
 

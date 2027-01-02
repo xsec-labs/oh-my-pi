@@ -231,7 +231,7 @@ import { credentialShapeRedaction } from "../xsec/secret-builtin-patterns";
 import { maskOutboundContext, maskOutboundText } from "../xsec/outbound-context";
 import { withCanonicalDeviceCall } from "../xsec/mcp-device-names";
 import { withdrawQueuedCustomMessages as withdrawQueued } from "../xsec/withdraw-queued";
-import { markHostMessage, notifyHostStop, XSEC_STOP_REASON } from "../xsec/subagent-control";
+import { hostPromptQueued, markHostMessage, notifyHostStop } from "../xsec/subagent-control";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
@@ -8926,13 +8926,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.userInitiated ?? !options?.synthetic) this.#noteUserTurn();
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
-		// A subagent turn that only host messages started answers the host's user, not the parent.
-		const onPromptQueued = options?.hostConversation
-			? (queued: readonly AgentMessage[]) => {
-					for (const message of queued) markHostMessage(message);
-					options.onPromptQueued?.(queued);
-				}
-			: options?.onPromptQueued;
+		const onPromptQueued = hostPromptQueued(options);
 
 		// If streaming, queue via steer()/followUp()/aside based on option
 		if (this.isStreaming) {
@@ -12283,7 +12277,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
 			this.agent.abort(options?.reason);
-			if (options?.reason === XSEC_STOP_REASON) notifyHostStop(this);
+			notifyHostStop(this, options?.reason);
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();

@@ -27,7 +27,13 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { PromptOptions } from "../session/agent-session-types";
+import type { ModelRegistry } from "../config/model-registry";
+import type { Settings } from "../config/settings";
+import { type BlobStore, resolveImageDataSync } from "../session/blob-store";
+import type { AuthStorage } from "../session/auth-storage";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
+import { createPersistedSubagentReviverFactory } from "../task/persisted-revive";
+import { cfgTaskAgentIdleTtlMs } from "../task/settings";
 import { SessionManager } from "../session/session-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -35,7 +41,7 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../task/types";
-import type { EventBus } from "../utils/event-bus";
+import { EventBus } from "../utils/event-bus";
 import { type AcpSecretOwner, restoreAcpSessionEvents, restoreAcpText } from "./acp-secret-stream";
 import {
 	QUEUED_SUBAGENT_CHANNEL,
@@ -88,7 +94,7 @@ export interface SubagentWiring {
 }
 
 /** What the ACP connection does for a hub. */
-export interface SubagentHubHost {
+interface SubagentHubHost {
 	notify(method: string, params: Record<string, unknown>): Promise<void>;
 	/** The connection's history replay, so a subagent's transcript reads like a loaded session's. */
 	replay(
@@ -138,15 +144,51 @@ export function registerSubagentWiring(session: AgentSession, wiring: SubagentWi
 	wirings.set(session, wiring);
 }
 
+/** The bus a new ACP session follows its subagents on; undefined when the host did not ask. */
+export function subagentHostBus(): EventBus | undefined {
+	return subagentsEnabled() ? new EventBus() : undefined;
+}
+
+/** Registers a session created with the {@link subagentHostBus} bus; a no-op without one. */
+export function wireSubagentHost(
+	session: AgentSession,
+	subagentEventBus: EventBus | undefined,
+	eventBus: EventBus,
+	host: { authStorage: AuthStorage; modelRegistry: ModelRegistry; baseOptions: { enableLsp?: boolean } },
+	settings: Settings,
+): void {
+	if (!subagentEventBus) return;
+	registerSubagentWiring(session, {
+		eventBus: subagentEventBus,
+		// Per session: the process-global reviver would be replaced by the next session's.
+		reviver: createPersistedSubagentReviverFactory({
+			session,
+			authStorage: host.authStorage,
+			modelRegistry: host.modelRegistry,
+			settings,
+			enableLsp: host.baseOptions.enableLsp ?? true,
+			eventBus,
+			subagentEventBus,
+		}),
+		idleTtlMs: Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(settings)) || 0),
+	});
+}
+
 /** The hub of an ACP session, when its host asked for subagents and the session was wired for them. */
 export function createSubagentHub(
 	sessionId: string,
 	session: AgentSession,
-	host: SubagentHubHost,
+	connection: { extNotification(method: string, params: Record<string, unknown>): Promise<void> },
+	blobs: BlobStore,
+	replay: SubagentHubHost["replay"],
 ): SubagentHub | undefined {
 	const wiring = wirings.get(session);
 	if (!wiring || !subagentsEnabled()) return undefined;
-	return new SubagentHub(sessionId, session, wiring, host);
+	return new SubagentHub(sessionId, session, wiring, {
+		notify: (method, params) => connection.extNotification(method, params),
+		replay,
+		resolveImageData: data => resolveImageDataSync(blobs, data),
+	});
 }
 
 function messageKey(message: AgentMessage): string {

@@ -58,15 +58,56 @@ export function onHostStop(session: object, hook: () => void): () => void {
 	return () => hooks.delete(hook);
 }
 
-/** Called by the session when it is aborted with {@link XSEC_STOP_REASON}. */
-export function notifyHostStop(session: object): void {
+/** Called by the session on every abort; only the host's stop reaches the hooks. */
+export function notifyHostStop(session: object, reason: unknown): void {
+	if (reason !== XSEC_STOP_REASON) return;
 	for (const hook of stopHooks.get(session) ?? []) hook();
+}
+
+/** Ties a run monitor to host stops of the session it currently drives. */
+export class HostStopBinding {
+	/** Whether a host stop ended this run. */
+	stopped = false;
+	#remove: (() => void) | undefined;
+	readonly #live: () => boolean;
+	readonly #stop: () => void;
+
+	/** `live` says whether the run can still be stopped; `stop` ends it. */
+	constructor(live: () => boolean, stop: () => void) {
+		this.#live = live;
+		this.#stop = stop;
+	}
+
+	/** Follows `session`, or none. */
+	bind(session: object | null): void {
+		this.#remove?.();
+		this.#remove = session
+			? onHostStop(session, () => {
+					if (!this.#live()) return;
+					this.stopped = true;
+					this.#stop();
+				})
+			: undefined;
+	}
 }
 
 const hostMessages = new WeakSet<AgentMessage>();
 
 export function markHostMessage(message: AgentMessage): void {
 	hostMessages.add(message);
+}
+
+type PromptQueued = (queued: readonly AgentMessage[]) => void;
+
+/** A prompt's `onPromptQueued`, which also marks what a host message queued. */
+export function hostPromptQueued(
+	options: { hostConversation?: boolean; onPromptQueued?: PromptQueued } | undefined,
+): PromptQueued | undefined {
+	if (!options?.hostConversation) return options?.onPromptQueued;
+	return queued => {
+		for (const message of queued) markHostMessage(message);
+		options.onPromptQueued?.(queued);
+	};
 }
 
 /** Whether every message of a turn came from the host's `_xsec/subagent/message`. */
@@ -81,6 +122,39 @@ export interface TrackedSpawn {
 }
 
 const spawnStops = new WeakMap<EventBus, Map<string, () => void>>();
+const stoppedSpawns = new WeakSet<TrackedSpawn>();
+
+/** The reason to tell the parent when the host stopped `run`. */
+export function hostStopReason(run: TrackedSpawn): string | undefined {
+	return stoppedSpawns.has(run) ? XSEC_STOP_REASON : undefined;
+}
+
+/** {@link trackSpawn} for one spawn of the task tool. */
+export function trackTaskSpawn(
+	session: { subagentEventBus?: EventBus; getAgentId?(): string | null },
+	run: TrackedSpawn,
+	spawn: {
+		toolCallId: string;
+		/** Absent for a spawn without a preassigned id, which is not tracked. */
+		id: string | undefined;
+		params: { agent?: string };
+		defaultAgent: string;
+		assignment: string;
+	},
+): void {
+	if (!spawn.id) return;
+	trackSpawn(
+		session.subagentEventBus,
+		{
+			id: spawn.id,
+			agent: spawn.params.agent?.trim() || spawn.defaultAgent,
+			assignment: spawn.assignment,
+			parentAgentId: session.getAgentId?.() ?? undefined,
+			parentToolCallId: spawn.toolCallId,
+		},
+		run,
+	);
+}
 
 /** Announces a spawn its owner adopted, which may still wait for a permit, and keeps its stop handle. */
 export function trackSpawn(
@@ -94,9 +168,8 @@ export function trackSpawn(
 		stops = new Map();
 		spawnStops.set(bus, stops);
 	}
-	let stoppedByHost = false;
 	const stop = () => {
-		stoppedByHost = true;
+		stoppedSpawns.add(run);
 		run.stop(XSEC_STOP_REASON);
 	};
 	stops.set(info.id, stop);
@@ -121,7 +194,7 @@ export function trackSpawn(
 			} else end("completed");
 		},
 		// `result` rejects only when the permit was never granted.
-		() => end("stopped", stoppedByHost ? XSEC_STOP_REASON : undefined),
+		() => end("stopped", hostStopReason(run)),
 	);
 }
 

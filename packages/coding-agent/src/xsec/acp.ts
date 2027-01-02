@@ -17,11 +17,11 @@ const SUBAGENT_UNWATCH_METHOD = "_xsec/subagent/unwatch";
 const SUBAGENT_MESSAGE_METHOD = "_xsec/subagent/message";
 const SUBAGENT_STOP_METHOD = "_xsec/subagent/stop";
 
-/** Resolves an ACP session id to its live session. Throws ACP's not-found error for an unknown id. */
-type SessionLookup = (sessionId: string) => AgentSession;
-
-/** A session's subagent hub; undefined when the host did not ask for subagents. */
-type SubagentLookup = (sessionId: string) => SubagentHub | undefined;
+/**
+ * Resolves an ACP session id to its live session and, when the host asked for subagents, their hub.
+ * Throws ACP's not-found error for an unknown id.
+ */
+type SessionLookup = (sessionId: string) => { session: AgentSession; subagents?: SubagentHub };
 
 /** Extension request params and results are JSON objects. */
 type ExtObject = { [key: string]: unknown };
@@ -39,7 +39,6 @@ export async function handleXsecExtMethod(
 	method: string,
 	params: ExtObject,
 	lookupSession: SessionLookup,
-	lookupSubagents: SubagentLookup,
 ): Promise<ExtObject> {
 	switch (method) {
 		case SESSION_CAPABILITIES_METHOD:
@@ -55,7 +54,7 @@ export async function handleXsecExtMethod(
 		case SUBAGENT_UNWATCH_METHOD:
 		case SUBAGENT_MESSAGE_METHOD:
 		case SUBAGENT_STOP_METHOD:
-			return await subagentMethod(method, params, lookupSubagents);
+			return await subagentMethod(method, params, lookupSession);
 		default:
 			throw RequestError.methodNotFound(method);
 	}
@@ -85,8 +84,8 @@ function stringParam(method: string, params: ExtObject, name: string): string {
 }
 
 /** `_xsec/subagent/*`, see `subagents.ts`. Without the host's opt-in the methods do not exist. */
-async function subagentMethod(method: string, params: ExtObject, lookup: SubagentLookup): Promise<ExtObject> {
-	const hub = lookup(sessionIdParam(method, params));
+async function subagentMethod(method: string, params: ExtObject, lookup: SessionLookup): Promise<ExtObject> {
+	const hub = lookup(sessionIdParam(method, params)).subagents;
 	if (!hub) throw RequestError.methodNotFound(method);
 	switch (method) {
 		case SUBAGENT_LIST_METHOD:
@@ -114,7 +113,7 @@ async function subagentMethod(method: string, params: ExtObject, lookup: Subagen
  * `ToolInfo` in this release carries no output schema or annotations, so the entries omit them.
  */
 function sessionCapabilities(params: ExtObject, lookupSession: SessionLookup): ExtObject {
-	const session = lookupSession(sessionIdParam(SESSION_CAPABILITIES_METHOD, params));
+	const { session } = lookupSession(sessionIdParam(SESSION_CAPABILITIES_METHOD, params));
 	const enabled = new Set(session.getEnabledToolNames());
 	const tools = session
 		.getAllToolInfos()
@@ -130,7 +129,7 @@ function sessionCapabilities(params: ExtObject, lookupSession: SessionLookup): E
 
 /** `{ goal }`: the session's goal as Desktop reads it, or null when the session has none. */
 async function sessionGoalGet(params: ExtObject, lookupSession: SessionLookup): Promise<ExtObject> {
-	const session = lookupSession(sessionIdParam(SESSION_GOAL_GET_METHOD, params));
+	const { session } = lookupSession(sessionIdParam(SESSION_GOAL_GET_METHOD, params));
 	return { goal: await readGoal(session) };
 }
 
@@ -142,7 +141,7 @@ async function sessionGoalGet(params: ExtObject, lookupSession: SessionLookup): 
 async function sessionGoalControl(params: ExtObject, lookupSession: SessionLookup): Promise<ExtObject> {
 	const sessionId = sessionIdParam(SESSION_GOAL_CONTROL_METHOD, params);
 	const request = goalControlRequest(params);
-	const session = lookupSession(sessionId);
+	const { session } = lookupSession(sessionId);
 	return { goal: await controlGoal(session, request) };
 }
 
@@ -170,7 +169,7 @@ function goalControlRequest(params: ExtObject): GoalControlRequest {
  * session has one; `composition.estimatedTokens` is the tokenizer's estimate of the same context.
  */
 function contextSnapshot(params: ExtObject, lookupSession: SessionLookup): ExtObject {
-	const session = lookupSession(sessionIdParam(CONTEXT_SNAPSHOT_METHOD, params));
+	const { session } = lookupSession(sessionIdParam(CONTEXT_SNAPSHOT_METHOD, params));
 	const usage = session.getContextUsage();
 	const model = session.model;
 	return {

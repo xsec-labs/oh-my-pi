@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added ACP subagent controls for hosts that set `PI_ACP_SUBAGENTS=1`: `_xsec/subagent/*` lists a session's subagents, keeps reporting their status after the parent turn ends, streams one agent's transcript, sends it messages, and stops it while leaving it open to further messages.
-
 ## [18.20.2] - 2026-11-14
 
 ### Added

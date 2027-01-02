@@ -459,10 +459,7 @@ export interface PromptOptions {
 	synthetic?: boolean;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
-	/**
-	 * A message an ACP host's user sent to a subagent (`_xsec/subagent/message`): the turn it starts
-	 * answers that user, and its result is not delivered to the parent agent.
-	 */
+	/** An ACP host's message to a subagent, whose turn the parent does not hear of (`xsec/subagent-control.ts`). */
 	hostConversation?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;

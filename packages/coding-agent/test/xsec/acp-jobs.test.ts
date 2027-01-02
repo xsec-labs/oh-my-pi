@@ -90,9 +90,9 @@ interface ToolCall {
 
 /**
  * A host over one ACP agent. The model answers a prompt with the tool calls `script` names for it, and
- * anything else (a tool result, a later prompt) with text.
+ * anything else (a tool result, a later prompt) with text. A prompt in `held` is answered once its promise resolves.
  */
-async function createHost(script: Record<string, ToolCall>) {
+async function createHost(script: Record<string, ToolCall>, held: Record<string, Promise<void>> = {}) {
 	const requests: string[] = [];
 	const waiters = new Set<() => void>();
 	const recheck = () => {
@@ -106,6 +106,7 @@ async function createHost(script: Record<string, ToolCall>) {
 			// The first prompt of a session carries a date reminder before its text.
 			const asked = last?.role === "user" ? textOf(last.content) : undefined;
 			const call = Object.entries(script).find(([prompt]) => asked?.endsWith(prompt))?.[1];
+			await Object.entries(held).find(([prompt]) => asked?.endsWith(prompt))?.[1];
 			return call ? { content: [{ type: "toolCall" as const, ...call }] } : { content: ["noted"] };
 		},
 	});
@@ -279,6 +280,25 @@ describe("_xsec/job", () => {
 		expect((await turn).stopReason).toBe("end_turn");
 		expect(host.requests.at(-1)).toContain("cancelled");
 		expect(host.requests.at(-1)).toContain(`用户在界面上停止了后台命令 ${id}：`);
+	}, 30_000);
+
+	it("adds no reply when the user stops a command while the model writes its last words", async () => {
+		const reply = Promise.withResolvers<void>();
+		const host = await createHost({ start: bash("sleep 300") }, { talk: reply.promise });
+		const session = await host.open();
+		await session.prompt("start");
+		await host.until(() => session.notified().length === 1);
+		const id = session.notified()[0]?.id ?? "";
+		const calls = host.requests.length;
+		const turn = session.prompt("talk");
+		await host.until(() => host.requests.length > calls);
+		expect(await session.stop(id)).toBe(true);
+		reply.resolve();
+		expect((await turn).stopReason).toBe("end_turn");
+		expect(host.requests).toHaveLength(calls + 1);
+		await session.prompt("next");
+		expect(host.requests).toHaveLength(calls + 2);
+		expect(host.requests.at(-1)?.split(`用户在界面上停止了后台命令 ${id}：`)).toHaveLength(2);
 	}, 30_000);
 
 	it("notifies changes of the whole agent tree together, until the session is disposed", async () => {

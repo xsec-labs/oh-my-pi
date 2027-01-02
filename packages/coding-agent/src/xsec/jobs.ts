@@ -141,8 +141,9 @@ export class JobsHub {
 	}
 
 	/**
-	 * Puts a hidden note in the context of the agent that started the job. It starts no turn: a running
-	 * one takes it at its next step, an idle session reads it with its next prompt.
+	 * Puts a hidden note in the context of the agent that started the job. It adds no model request: a turn
+	 * running a tool takes it at the step that follows, anything else reads it with its next prompt. A note
+	 * queued while the model writes its last words would get a reply of its own.
 	 */
 	#tellModel(job: AsyncJob): void {
 		const owner = job.ownerId === undefined ? undefined : AgentRegistry.global().get(job.ownerId)?.session;
@@ -157,7 +158,7 @@ export class JobsHub {
 					display: false,
 					attribution: "agent",
 				},
-				{ deliverAs: target.isStreaming ? "aside" : "nextTurn" },
+				{ deliverAs: target.agent.state.pendingToolCalls.size > 0 ? "aside" : "nextTurn" },
 			)
 			.catch(error => logger.warn("Failed to report a stopped job", { jobId: job.id, error: String(error) }));
 	}

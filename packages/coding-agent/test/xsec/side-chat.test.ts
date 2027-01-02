@@ -702,6 +702,7 @@ describe("side chat model and images", () => {
 		await h.ended();
 		await h.session.prompt("and again");
 
+		expect(JSON.stringify(h.session.messages)).not.toContain("edited in place");
 		expect(JSON.stringify(h.main[1]!.context.messages)).not.toContain("edited in place");
 		expect(JSON.stringify(h.main[1]!.context.messages)).toContain("keep me");
 	});

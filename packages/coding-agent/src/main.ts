@@ -151,6 +151,8 @@ import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForD
 import { EventBus } from "./utils/event-bus";
 import { acpTitleSystemPrompt, enableAcpAutoTitle } from "./xsec/acp-auto-title";
 import { takeHandoff } from "./xsec/handoff";
+import { subagentsEnabled } from "./xsec/subagent-control";
+import { registerSubagentWiring } from "./xsec/subagents";
 import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
 import { CliUsageError } from "./cli/usage-error";
 import { scheduleGcAutoCompress } from "./cli/gc-auto-compress";
@@ -598,6 +600,8 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 				`Trusted extension failed to load: ${trustedExtensions.errors.map(item => item.error).join("; ")}`,
 			);
 		}
+		// An ACP host that shows subagents follows them on this bus.
+		const subagentEventBus = subagentsEnabled() ? new EventBus() : undefined;
 		// Like every top-level session, it holds process-wide effects (`worktree.base`, request
 		// limits, …) on its own project's settings until disposed; its requests redact credentials
 		// per that project's `secrets.enabled` regardless of which session holds the effects.
@@ -616,8 +620,25 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			enableMCP: false,
 			titleSystemPrompt,
 			eventBus,
+			subagentEventBus,
 			preloadedExtensions: trustedExtensions,
 		});
+		if (subagentEventBus) {
+			registerSubagentWiring(nextSession, {
+				eventBus: subagentEventBus,
+				// Per session: the process-global reviver would be replaced by the next session's.
+				reviver: createPersistedSubagentReviverFactory({
+					session: nextSession,
+					authStorage: args.authStorage,
+					modelRegistry: args.modelRegistry,
+					settings: nextSettings,
+					enableLsp: args.baseOptions.enableLsp ?? true,
+					eventBus,
+					subagentEventBus,
+				}),
+				idleTtlMs: Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(nextSettings)) || 0),
+			});
+		}
 		if (args.parsedArgs.apiKey && !args.baseOptions.model && nextSession.model) {
 			args.authStorage.keys.setRuntime(nextSession.model.provider, args.parsedArgs.apiKey);
 		}

@@ -2,6 +2,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import type { AgentSession } from "../session/agent-session";
 import { type GoalControlRequest, controlGoal, isGoalControlAction, readGoal } from "./goal";
+import type { SubagentHub } from "./subagents";
 import { buildContextComposition, COMPOSITION_SCHEMA_VERSION } from "./usage-composition";
 
 export * from "./acp-continue";
@@ -10,9 +11,17 @@ const SESSION_CAPABILITIES_METHOD = "_xsec/session/capabilities";
 const SESSION_GOAL_GET_METHOD = "_xsec/session/goal/get";
 const SESSION_GOAL_CONTROL_METHOD = "_xsec/session/goal/control";
 const CONTEXT_SNAPSHOT_METHOD = "_xsec/context/snapshot";
+const SUBAGENT_LIST_METHOD = "_xsec/subagent/list";
+const SUBAGENT_WATCH_METHOD = "_xsec/subagent/watch";
+const SUBAGENT_UNWATCH_METHOD = "_xsec/subagent/unwatch";
+const SUBAGENT_MESSAGE_METHOD = "_xsec/subagent/message";
+const SUBAGENT_STOP_METHOD = "_xsec/subagent/stop";
 
 /** Resolves an ACP session id to its live session. Throws ACP's not-found error for an unknown id. */
 type SessionLookup = (sessionId: string) => AgentSession;
+
+/** A session's subagent hub; undefined when the host did not ask for subagents. */
+type SubagentLookup = (sessionId: string) => SubagentHub | undefined;
 
 /** Extension request params and results are JSON objects. */
 type ExtObject = { [key: string]: unknown };
@@ -30,6 +39,7 @@ export async function handleXsecExtMethod(
 	method: string,
 	params: ExtObject,
 	lookupSession: SessionLookup,
+	lookupSubagents: SubagentLookup,
 ): Promise<ExtObject> {
 	switch (method) {
 		case SESSION_CAPABILITIES_METHOD:
@@ -40,6 +50,12 @@ export async function handleXsecExtMethod(
 			return await sessionGoalControl(params, lookupSession);
 		case CONTEXT_SNAPSHOT_METHOD:
 			return contextSnapshot(params, lookupSession);
+		case SUBAGENT_LIST_METHOD:
+		case SUBAGENT_WATCH_METHOD:
+		case SUBAGENT_UNWATCH_METHOD:
+		case SUBAGENT_MESSAGE_METHOD:
+		case SUBAGENT_STOP_METHOD:
+			return await subagentMethod(method, params, lookupSubagents);
 		default:
 			throw RequestError.methodNotFound(method);
 	}
@@ -58,6 +74,38 @@ function sessionIdParam(method: string, params: ExtObject): string {
 		throw RequestError.invalidParams({ method }, "sessionId must be a non-empty string");
 	}
 	return sessionId;
+}
+
+function stringParam(method: string, params: ExtObject, name: string): string {
+	const value = params[name];
+	if (typeof value !== "string" || value.length === 0) {
+		throw RequestError.invalidParams({ method }, `${name} must be a non-empty string`);
+	}
+	return value;
+}
+
+/** `_xsec/subagent/*`, see `subagents.ts`. Without the host's opt-in the methods do not exist. */
+async function subagentMethod(method: string, params: ExtObject, lookup: SubagentLookup): Promise<ExtObject> {
+	const hub = lookup(sessionIdParam(method, params));
+	if (!hub) throw RequestError.methodNotFound(method);
+	switch (method) {
+		case SUBAGENT_LIST_METHOD:
+			return { agents: await hub.list() };
+		case SUBAGENT_WATCH_METHOD:
+			return { watchId: await hub.watch(stringParam(method, params, "agentId")) };
+		case SUBAGENT_UNWATCH_METHOD:
+			hub.unwatch(stringParam(method, params, "watchId"));
+			return {};
+		case SUBAGENT_MESSAGE_METHOD:
+			await hub.message(
+				stringParam(method, params, "agentId"),
+				stringParam(method, params, "messageId"),
+				stringParam(method, params, "text"),
+			);
+			return { accepted: true };
+		default:
+			return { stopped: await hub.stop(stringParam(method, params, "agentId")) };
+	}
 }
 
 /**

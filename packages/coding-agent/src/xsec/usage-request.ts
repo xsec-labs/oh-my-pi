@@ -23,11 +23,11 @@ import {
 export const USAGE_REQUEST_METHOD = "_xsec/usage/request";
 
 /**
- * Where a request came from. Only `main` (a request of the session's own conversation, with the tool loop's
- * follow-up requests) is sent today; the others are reserved so Desktop's schema does not change when the
- * fork starts reporting them.
+ * Where a request came from. `main` (a request of the session's own conversation, with the tool loop's
+ * follow-up requests) and `side` (a side chat's request) are sent today; the others are reserved so Desktop's
+ * schema does not change when the fork starts reporting them.
  */
-export type UsageRequestKind = "main" | "compaction" | "title" | "subagent";
+export type UsageRequestKind = "main" | "compaction" | "title" | "subagent" | "side";
 
 export type UsageRequestParams = {
 	schemaVersion: typeof COMPOSITION_SCHEMA_VERSION;
@@ -70,6 +70,27 @@ export function usageRequestNotification(
 	session: AgentSession,
 	message: AgentMessage,
 ): { method: typeof USAGE_REQUEST_METHOD; params: UsageRequestParams } | undefined {
+	return requestNotification("main", sessionId, session, message);
+}
+
+/**
+ * The same for one request of a side chat. It shares the main requests' `seq`, but nothing it read counts as
+ * what the main context gained: `added` is empty, and the next main request's `added` ignores it.
+ */
+export function sideUsageNotification(
+	sessionId: string,
+	session: AgentSession,
+	message: AgentMessage,
+): { method: typeof USAGE_REQUEST_METHOD; params: UsageRequestParams } | undefined {
+	return requestNotification("side", sessionId, session, message);
+}
+
+function requestNotification(
+	kind: "main" | "side",
+	sessionId: string,
+	session: AgentSession,
+	message: AgentMessage,
+): { method: typeof USAGE_REQUEST_METHOD; params: UsageRequestParams } | undefined {
 	if (message.role !== "assistant" || !usageRequestsEnabled()) return undefined;
 	const { usage } = message;
 	const input = usage.input ?? 0;
@@ -81,12 +102,12 @@ export function usageRequestNotification(
 		const seq = (sequences.get(session) ?? 0) + 1;
 		sequences.set(session, seq);
 		const split = buildRequestComposition(session, message, previousReplies.get(session));
-		previousReplies.set(session, message);
+		if (kind === "main") previousReplies.set(session, message);
 		const params: UsageRequestParams = {
 			schemaVersion: COMPOSITION_SCHEMA_VERSION,
 			sessionId,
 			seq,
-			kind: "main",
+			kind,
 			completedAt: Date.now(),
 			provider: message.provider,
 			model: message.model,
@@ -100,7 +121,7 @@ export function usageRequestNotification(
 				...(usage.reasoningTokens !== undefined ? { reasoning: usage.reasoningTokens } : {}),
 			},
 			composition: split.composition,
-			added: split.added,
+			added: kind === "main" ? split.added : [],
 			reply: split.reply,
 		};
 		const contextWindow = session.model?.contextWindow;

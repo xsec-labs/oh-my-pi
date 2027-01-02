@@ -231,6 +231,9 @@ import { credentialShapeRedaction } from "../xsec/secret-builtin-patterns";
 import { maskOutboundContext, maskOutboundText } from "../xsec/outbound-context";
 import { withCanonicalDeviceCall } from "../xsec/mcp-device-names";
 import { withdrawQueuedCustomMessages as withdrawQueued } from "../xsec/withdraw-queued";
+import { cancelSideChats } from "../xsec/side-chat";
+import { runEphemeralToolLoop } from "../xsec/side-chat-loop";
+import { RunningToolCalls, type SideChatToolFactory } from "../xsec/side-chat-tools";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
@@ -1109,6 +1112,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	/** Tool calls with no result in the history yet, which a side chat is told about. */
+	readonly runningToolCalls = new RunningToolCalls();
+	/** Builds the read-only tools of side chats. */
+	readonly sideChatTools?: SideChatToolFactory;
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
@@ -2190,6 +2197,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.settings = config.settings;
+		this.sideChatTools = config.sideChatTools;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
@@ -4058,6 +4066,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
+		this.runningToolCalls.observe(event);
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
@@ -6395,6 +6404,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
+		cancelSideChats(this);
 		if (this.#sessionTransitionDepth++ === 0) {
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;
@@ -6718,6 +6728,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#disposeCall?: Promise<void>;
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
+		cancelSideChats(this);
 		if (!this.#disposeCall) this.#disposeCall = this.#doDispose(options);
 		return this.#disposeCall;
 	}
@@ -13807,6 +13818,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptImages,
 			imageDescriptionNotice,
 			args.conversationKey,
+			args.toolLoop,
 		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
 		assertEphemeralTurnReady();
@@ -13890,6 +13902,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		assertEphemeralTurnReady();
 		try {
+			if (args.toolLoop) {
+				const reply = await runEphemeralToolLoop(args.toolLoop, context, {
+					stream: (next, final) =>
+						this.#sideStreamFn(model, next, final ? { ...options, toolChoice: "none" } : options),
+					mask: next => maskOutboundContext(this.#obfuscator, next),
+					report: reportUsage,
+					assertReady: assertEphemeralTurnReady,
+				});
+				return { replyText: "", assistantMessage: reply };
+			}
 			const stream = await this.#sideStreamFn(model, context, options);
 			for await (const event of stream) {
 				if (event.type === "text_delta") {
@@ -13984,8 +14006,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images?: ImageContent[],
 		imageDescriptionNotice?: CustomMessage,
 		conversationKey?: string,
+		toolLoop?: EphemeralTurnOptions["toolLoop"],
 	): AgentMessage[] {
-		const messages = [...this.messages];
+		let messages = [...this.messages];
 		const streaming = this.agent.state.streamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
 			const preservedBlocks: AssistantMessage["content"] = [];
@@ -14016,9 +14039,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 		}
+		if (toolLoop) messages = toolLoop.prepareMessages(messages);
 		const reminder: AgentMessage = {
 			role: "developer",
-			content: [{ type: "text", text: sideChannelNoToolsReminder }],
+			content: [{ type: "text", text: toolLoop?.reminder ?? sideChannelNoToolsReminder }],
 			attribution: "agent",
 			timestamp: Date.now(),
 		};

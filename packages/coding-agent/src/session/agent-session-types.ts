@@ -52,6 +52,8 @@ import type { XdevState } from "../tools/xdev";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
+import type { EphemeralToolLoop } from "../xsec/side-chat-loop";
+import type { SideChatToolFactory } from "../xsec/side-chat-tools";
 import type { CostGateApi } from "./cost-gate";
 import type { SessionManager } from "./session-manager";
 
@@ -389,6 +391,8 @@ export interface AgentSessionConfig {
 	providerPromptCacheKeySource?: "explicit" | "fork";
 	/** Builds each advisor's own tool slate against a tool session no other advisor shares. */
 	advisorTools?: AdvisorToolFactory;
+	/** Builds the read-only tools of side chats (xsec/side-chat-tools.ts). */
+	sideChatTools?: SideChatToolFactory;
 	/**
 	 * The execute-time context for the advisor's loop and bridge tools.
 	 *
@@ -669,6 +673,8 @@ export interface EphemeralTurnOptions {
 	onUsage?: (message: AssistantMessage) => void;
 	signal?: AbortSignal;
 	dedupeReply?: boolean;
+	/** Answer with read-only tools, as a side chat does (xsec/side-chat-loop.ts). The loop streams the text itself. */
+	toolLoop?: EphemeralToolLoop;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
 }

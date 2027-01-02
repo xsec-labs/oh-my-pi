@@ -320,6 +320,8 @@ export interface ToolSession {
 	customToolPaths?: ToolPathWithSource[];
 	/** Whether LSP integrations are enabled */
 	enableLsp?: boolean;
+	/** A side chat's read-only tool session: reads start no other program (xsec/side-chat-tools.ts). */
+	sideChat?: boolean;
 	/** Whether LSP is limited to navigation and diagnostics. */
 	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */

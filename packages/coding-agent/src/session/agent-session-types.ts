@@ -677,6 +677,9 @@ export interface EphemeralTurnOptions {
 	dedupeReply?: boolean;
 	/** Answer with read-only tools, as a side chat does (xsec/side-chat-loop.ts). The loop streams the text itself. */
 	toolLoop?: EphemeralToolLoop;
+	/** Answer with this model and `thinkingLevel` instead of following the session's (a side chat's own). */
+	model?: Model;
+	thinkingLevel?: ThinkingLevel;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
 }

@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Context, Message, SimpleStreamOptions, ToolCall } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { Context, ImageContent, Message, SimpleStreamOptions, ToolCall } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Snowflake } from "@oh-my-pi/pi-utils";
@@ -551,6 +552,149 @@ describe("side chat requests", () => {
 	});
 });
 
+/** A second model the session can offer, which records what it is sent. */
+function otherModel(h: Harness, options: { release?: Promise<void> } = {}): MockModel {
+	const other = createMockModel({
+		id: "other-model",
+		reasoning: true,
+		handler: async () => {
+			await options.release;
+			return { content: ["from the other model"] };
+		},
+	});
+	Object.assign(other, { thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] } });
+	spyOn(h.session, "getAvailableModels").mockReturnValue([h.mock, other]);
+	return other;
+}
+
+const RED_PIXEL: ImageContent = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+};
+const BLUE_PIXEL: ImageContent = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/eL9GtQAAAABJRU5ErkJggg==",
+};
+
+function imageData(context: Context): string[] {
+	return context.messages.flatMap(message =>
+		Array.isArray(message.content)
+			? message.content.flatMap(block => (block.type === "image" ? [block.data] : []))
+			: [],
+	);
+}
+
+describe("side chat model and images", () => {
+	it("answer with their own model and level, leaving the main conversation's alone", async () => {
+		const h = await harness({ main: [{ content: ["main reply"] }, { content: ["main again"] }] });
+		const other = otherModel(h);
+		await h.session.prompt("hello");
+		const level = h.session.thinkingLevel;
+
+		await h.ask("q", { model: "mock/other-model", thinking: "high" });
+
+		expect(await h.ended()).toMatchObject({
+			status: "complete",
+			text: "from the other model",
+			model: "mock/other-model",
+		});
+		expect(other.calls.map(call => call.options?.reasoning)).toEqual([Effort.High]);
+		expect(h.side).toHaveLength(0);
+		expect(h.session.model).toBe(h.mock);
+		expect(h.session.thinkingLevel).toBe(level);
+		await h.session.prompt("and again");
+		expect(h.main).toHaveLength(2);
+		expect(other.calls).toHaveLength(1);
+	});
+
+	it("keep their own model when the main conversation switches during the answer", async () => {
+		const release = Promise.withResolvers<void>();
+		const h = await harness({ main: [{ content: ["main reply"] }], side: [hang(release.promise)] });
+		const other = otherModel(h);
+		await h.session.prompt("hello");
+
+		await h.ask("q", { model: "mock/mock-model" });
+		await h.session.setModelTemporary(other);
+		release.resolve();
+
+		expect(await h.ended()).toMatchObject({ status: "complete", text: "late", model: "mock/mock-model" });
+		expect(other.calls).toHaveLength(0);
+	});
+
+	it("refuse an unknown model, a level the model lacks and too many images, sending nothing", async () => {
+		const h = await harness();
+		otherModel(h);
+
+		await expect(h.ask("q", { model: "mock/none" })).rejects.toThrow("unknown model: mock/none");
+		await expect(h.ask("q", { model: "mock/other-model", thinking: "xhigh" })).rejects.toThrow(
+			'no thinking level "xhigh"',
+		);
+		await expect(h.ask("q", { images: new Array(9).fill(RED_PIXEL) })).rejects.toThrow("at most 8 images");
+		expect(h.side).toHaveLength(0);
+		expect(h.updates).toHaveLength(0);
+	});
+
+	it("send a model that reads images those of the question and of the earlier turns", async () => {
+		const h = await harness({ side: [say("two pixels")], images: true });
+
+		await h.ask("and this one?", {
+			history: [{ question: "what is this?", answer: "a pixel", images: [RED_PIXEL] }],
+			images: [BLUE_PIXEL],
+		});
+
+		expect(await h.ended()).toMatchObject({ status: "complete" });
+		// Resized as a prompt's attachments are, so compare them with each other, not with what was sent.
+		const [earlier, asked, ...rest] = imageData(h.side[0]!.context);
+		expect(rest).toEqual([]);
+		expect(asked).toBeString();
+		expect(earlier).not.toBe(asked);
+	});
+
+	it("add the headers and messages of a side_request handler to the side request only", async () => {
+		const h = await harness({
+			main: [{ content: ["main reply"] }],
+			side: [say("ok")],
+			extension: pi => {
+				pi.on("side_request", event => ({
+					messages: event.messages.filter(
+						message => !(message.role === "user" && JSON.stringify(message.content).includes("drop me")),
+					),
+					headers: { "x-side": event.sessionId },
+				}));
+			},
+		});
+		await h.session.prompt("drop me");
+
+		await h.ask("q");
+
+		expect(await h.ended()).toMatchObject({ status: "complete" });
+		expect(JSON.stringify(h.side[0]!.context.messages)).not.toContain("drop me");
+		expect(textOf(h.side[0]!.context.messages.at(-1)!)).toContain("q");
+		expect(h.side[0]!.options?.headers?.["x-side"]).toBeString();
+		expect(JSON.stringify(h.main[0]!.context.messages)).toContain("drop me");
+		expect(h.main[0]!.options?.headers?.["x-side"]).toBeUndefined();
+	});
+
+	it("fail the question, sending nothing, when a side_request handler throws", async () => {
+		const h = await harness({
+			extension: pi => {
+				pi.on("side_request", () => {
+					throw new Error("the fold record is unreadable");
+				});
+			},
+		});
+
+		await h.ask("q");
+
+		const end = await h.ended();
+		expect(end.status).toBe("error");
+		expect(end.error).toContain("the fold record is unreadable");
+		expect(h.side).toHaveLength(0);
+	});
+});
+
 describe("side chat limits", () => {
 	it("end once on cancel, and ask the model nothing more", async () => {
 		const release = Promise.withResolvers<void>();
@@ -647,6 +791,36 @@ describe("side chat usage", () => {
 		// The main conversation's next report follows them in the same sequence.
 		const next = usageRequestNotification(SESSION_ID, h.session, h.session.messages.at(-1)!);
 		expect(next?.params).toMatchObject({ kind: "main", seq: 3 });
+	});
+
+	it("describes images for a model that cannot see them, once each, and reports that request", async () => {
+		const vision = createMockModel({
+			id: "vision-model",
+			handler: () => ({ content: ["a red pixel"], usage: { input: 20, output: 4 } }),
+		});
+		Object.assign(vision, { input: ["text", "image"] });
+		const answers =
+			(text: string): SideScript =>
+			() => ({ content: [text], usage: { input: 10, output: 5 } });
+		const h = await harness({ side: [answers("red"), answers("still red")] });
+		spyOn(h.session.modelRegistry, "getAvailable").mockReturnValue([vision]);
+
+		await h.ask("what colour?", { images: [RED_PIXEL] });
+		await h.ended("topic", "turn-1");
+		await h.ask("sure?", { history: [{ question: "what colour?", answer: "red", images: [RED_PIXEL] }] });
+		await h.ended("topic", "turn-2");
+
+		expect(vision.calls).toHaveLength(1);
+		expect(imageData(h.side[0]!.context)).toEqual([]);
+		expect(textOf(h.side[0]!.context.messages.at(-1)!)).toContain("<image>\na red pixel\n</image>");
+		expect(JSON.stringify(h.side[1]!.context.messages)).toContain("a red pixel");
+		const usage = h.notifications.filter(n => n.method === "_xsec/usage/request").map(n => n.params);
+		// The description, then the two answers.
+		expect(usage.map(params => [params.kind, params.model])).toEqual([
+			["side", "vision-model"],
+			["side", "mock-model"],
+			["side", "mock-model"],
+		]);
 	});
 });
 

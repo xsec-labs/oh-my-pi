@@ -1724,7 +1724,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const imageInput =
 				imageKind === "svg"
 					? await loadSvgImageInput(imageLoadOptions)
-					: imageKind === "heif"
+					: imageKind === "heif" && !this.session.sideChat
 						? await loadHeifImageInput({ ...imageLoadOptions, detectedMimeType: mimeType }, signal)
 						: await loadImageInput({ ...imageLoadOptions, detectedMimeType: mimeType });
 			if (!imageInput) {

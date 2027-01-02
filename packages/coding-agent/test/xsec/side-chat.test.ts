@@ -2,7 +2,7 @@
  * Side chats over ACP (`_xsec/session/side/*`): a question asked beside the main conversation is answered from
  * it, reads with its own read-only tools, and leaves the session as it was.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -62,6 +62,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const session of sessions.splice(0)) await session.dispose();
 	for (const authStorage of authStorages.splice(0)) authStorage.close();
 	await fs.rm(tempDir, { recursive: true, force: true });
@@ -93,6 +94,8 @@ interface HarnessOptions {
 	extension?: ExtensionFactory;
 	settings?: Record<string, unknown>;
 	toolNames?: string[];
+	/** The model reads images, so `read` loads them. */
+	images?: boolean;
 }
 
 async function harness(options: HarnessOptions = {}): Promise<Harness> {
@@ -115,6 +118,7 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
 			return next;
 		},
 	});
+	if (options.images) Object.assign(mock, { input: ["text", "image"] });
 	const authStorage = createInMemoryAuthStorage();
 	authStorages.push(authStorage);
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -438,6 +442,45 @@ describe("side chat requests", () => {
 		expect(seen).toEqual([]);
 	});
 
+	it("keep the main conversation's stream rules away from the side chat's calls", async () => {
+		await Bun.write(path.join(tempDir, "a.txt"), "a\n");
+		const h = await harness({ side: [use(toolCall("read", { path: "a.txt" })), say("ok")] });
+		const before = spyOn(h.session.extensionRunner!, "runToolCallPreflightBefore");
+		const after = spyOn(h.session.extensionRunner!, "runToolCallPreflightAfter");
+
+		await h.ask("read a");
+		await h.ended();
+
+		expect(h.events().filter(e => e.status === "done")).toHaveLength(1);
+		expect(before).not.toHaveBeenCalled();
+		expect(after).not.toHaveBeenCalled();
+	});
+
+	it("start no PDF renderer and no image decoder", async () => {
+		await Bun.write(path.join(tempDir, "doc.pdf"), "%PDF-1.4\n");
+		// A HEIF `ftyp` box with the `heic` brand: decoding it takes ffmpeg.
+		await Bun.write(path.join(tempDir, "photo.heic"), Buffer.from("\0\0\0\x18ftypheic\0\0\0\0mif1heic", "binary"));
+		const h = await harness({
+			images: true,
+			side: [
+				use(
+					toolCall("read", { path: "doc.pdf:page1.png" }, "pdf"),
+					toolCall("read", { path: "photo.heic" }, "heic"),
+				),
+				say("ok"),
+			],
+		});
+
+		await h.ask("look at these");
+		await h.ended();
+
+		const results = new Map(toolResults(h.side[1]!.context).map(result => [result.toolCallId, result]));
+		// Rendering a PDF page starts a browser: such a read asks for approval, which a side chat never does.
+		expect(results.get("pdf")!.text).toContain("needs the user's approval");
+		// The in-process codec's answer, not the ffmpeg decoder's.
+		expect(results.get("heic")!.text).toContain("is not a decodable image/heic image");
+	});
+
 	it("refuse a read that would need approval instead of asking", async () => {
 		await Bun.write(path.join(tempDir, "a.txt"), "needs-approval\n");
 		const asked: string[] = [];
@@ -639,6 +682,42 @@ describe("side chat secrets", () => {
 	});
 });
 
+describe("side chat tool arguments with secrets", () => {
+	it("restores a placeholder the model wrote into a path", async () => {
+		const secret = "SIDE-PATH-KEY-9042";
+		await Bun.write(path.join(tempDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+		await Bun.write(path.join(tempDir, `${secret}.txt`), "found-by-restored-path\n");
+		const h = await harness({
+			settings: { "secrets.enabled": true },
+			side: [
+				context => {
+					const placeholder = /\$\$(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/.exec(
+						JSON.stringify(context.messages),
+					)![0];
+					return { content: [toolCall("read", { path: `${placeholder}.txt` })] };
+				},
+				say("ok"),
+			],
+		});
+
+		await h.ask(`read the file named ${secret}`);
+		await h.ended();
+
+		expect(
+			h
+				.events()
+				.filter(e => e.type === "step")
+				.at(-1),
+		).toMatchObject({
+			target: `${secret}.txt`,
+			status: "done",
+		});
+		const [result] = toolResults(h.side[1]!.context);
+		expect(result!.text).toContain("found-by-restored-path");
+		expect(result!.text).not.toContain(secret);
+	});
+});
+
 describe("side chat path gate", () => {
 	it("allows local files and session records, and refuses everything that leaves the machine", () => {
 		for (const path of [
@@ -667,6 +746,10 @@ describe("side chat path gate", () => {
 			"a.txt;http://x",
 			"a.txt, mcp://s",
 			"photo.png?q=what",
+			"shot.png?x=/&q=hi",
+			"shot.png?%71=hi",
+			"a.db?%71=VACUUM INTO '/tmp/x'",
+			"local://a.db%3Fq=select 1",
 		]) {
 			expect([path, refusesSidePath(path)]).toEqual([path, true]);
 		}

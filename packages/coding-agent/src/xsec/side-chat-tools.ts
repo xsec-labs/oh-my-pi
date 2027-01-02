@@ -37,7 +37,8 @@ export interface SideChatToolHost {
 /**
  * The read-only tools of a side chat: `read`, `grep` and `glob` with their own conversation state, wrapped like
  * every tool so the host's `tool_call` hook (its approval gate) sees each call. They read as the session itself
- * does, and cannot start a language server or a video decoder (`ToolSession.sideChat`).
+ * does, and start no other program: no language server, video or image decoder, PDF renderer or IDA
+ * (`ToolSession.sideChat`).
  */
 export function createSideChatTools(host: SideChatToolHost, onExecute: (toolCallId: string) => void): Tool[] {
 	const { toolSession } = host;
@@ -83,10 +84,29 @@ function refusesToken(token: string): boolean {
 	return opaque !== undefined && !Object.hasOwn(LOCAL_SCHEMES, opaque);
 }
 
+/**
+ * Whether any query string in the value has a `q` parameter, parsed as `read` parses it: `?q=` asks a vision
+ * model (another request) or runs SQL on a database, which can create files.
+ */
+function hasQueryParameter(value: string): boolean {
+	for (let at = value.indexOf("?"); at !== -1; at = value.indexOf("?", at + 1)) {
+		if (new URLSearchParams(value.slice(at + 1)).has("q")) return true;
+	}
+	return false;
+}
+
+/** The value as an internal URL handler may decode it; the value itself when it is not validly encoded. */
+function percentDecoded(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
 /** Whether one `path` argument reaches anything but local files and the session's own records. */
 export function refusesSidePath(value: string): boolean {
-	// `?q=` asks a vision model, which is another request.
-	if (/\?[^/\\]*\bq=/.test(value)) return true;
+	if (hasQueryParameter(value) || hasQueryParameter(percentDecoded(value))) return true;
 	for (const match of value.matchAll(SCHEME_RE)) {
 		if (!Object.hasOwn(LOCAL_SCHEMES, match[1]!.toLowerCase())) return true;
 	}

@@ -1,17 +1,24 @@
 #!/usr/bin/env bun
 /**
- * Decides whether a release tag may publish: the tagged commit must be on `xsec`,
- * and the newest `xsec CI` push run on that commit must have finished with
+ * Decides whether a release tag may publish: the tagged commit must be on a
+ * release branch (`xsec`, or the old line `xsec-18`), and the newest `xsec CI`
+ * push run of a release branch that contains it must have finished with
  * success. xsec-release.yml's tag_guard job runs this before publish, and a
  * manual run runs it on the commit it started on.
  *
  * Usage (GitHub Actions): bun scripts/xsec/check-release-tag.ts <commit>
  * Needs GITHUB_TOKEN with `actions: read`, GITHUB_REPOSITORY, and origin/xsec
- * fetched. GITHUB_API_URL defaults to https://api.github.com.
+ * fetched, and origin/xsec-18 where that branch exists. GITHUB_API_URL defaults
+ * to https://api.github.com.
  */
 import { isAncestor, resolveCommit } from "./sync-git";
 
 const XSEC_BRANCH = "xsec";
+/**
+ * The branches a release may be cut from. `xsec-18` keeps the fork on upstream 18
+ * for urgent fixes while `xsec` moves to a new upstream line; it need not exist.
+ */
+const RELEASE_BRANCHES: readonly string[] = [XSEC_BRANCH, "xsec-18"];
 const XSEC_CI_NAME = "xsec CI";
 const XSEC_CI_PATH = ".github/workflows/xsec-ci.yml";
 
@@ -30,8 +37,8 @@ export interface WorkflowRun {
 export interface ReleaseFacts {
 	/** The full SHA of the tagged commit. */
 	sha: string;
-	/** Whether that commit is reachable from origin/xsec. */
-	reachableFromXsec: boolean;
+	/** The release branches whose origin tip reaches that commit. */
+	branches: readonly string[];
 	/** The repository's runs for that commit, as listXsecCiRuns returns them. */
 	runs: readonly WorkflowRun[];
 }
@@ -46,23 +53,25 @@ function compareRuns(a: WorkflowRun, b: WorkflowRun): number {
 }
 
 /**
- * Whether a tag may publish. The newest `xsec CI` push run on the commit decides:
- * an older failure does not block a commit whose newest run succeeded, and a
+ * Whether a tag may publish. The newest `xsec CI` push run on the commit, among
+ * those of the release branches that contain it, decides: an older failure does not block a commit whose newest run succeeded, and a
  * newer failure blocks a commit whose earlier run succeeded.
  */
 export function decideRelease(facts: ReleaseFacts): ReleaseDecision {
-	if (!facts.reachableFromXsec) {
-		return { ok: false, reason: `${facts.sha} is not reachable from origin/${XSEC_BRANCH}` };
+	if (facts.branches.length === 0) {
+		const refs = RELEASE_BRANCHES.map(branch => `origin/${branch}`).join(" or ");
+		return { ok: false, reason: `${facts.sha} is not reachable from ${refs}` };
 	}
 	const matching = facts.runs.filter(
 		run =>
 			run.path === XSEC_CI_PATH &&
 			run.event === "push" &&
-			run.head_branch === XSEC_BRANCH &&
+			run.head_branch !== null &&
+			facts.branches.includes(run.head_branch) &&
 			run.head_sha === facts.sha,
 	);
 	if (matching.length === 0) {
-		return { ok: false, reason: `no ${XSEC_CI_NAME} push run on ${XSEC_BRANCH} for ${facts.sha}` };
+		return { ok: false, reason: `no ${XSEC_CI_NAME} push run on ${facts.branches.join(" or ")} for ${facts.sha}` };
 	}
 	const newest = matching.reduce((latest, run) => (compareRuns(run, latest) > 0 ? run : latest));
 	if (newest.status !== "completed") {
@@ -74,7 +83,7 @@ export function decideRelease(facts: ReleaseFacts): ReleaseDecision {
 	return { ok: true, reason: `${XSEC_CI_NAME} run ${newest.id} succeeded on ${facts.sha}` };
 }
 
-/** The repository's push runs of xsec-ci.yml for a commit on xsec, newest first. */
+/** The repository's push runs for a commit, on every branch, newest first. */
 export async function listXsecCiRuns(options: {
 	apiUrl: string;
 	repository: string;
@@ -83,7 +92,6 @@ export async function listXsecCiRuns(options: {
 }): Promise<WorkflowRun[]> {
 	const url = new URL(`${options.apiUrl}/repos/${options.repository}/actions/runs`);
 	url.searchParams.set("head_sha", options.sha);
-	url.searchParams.set("branch", XSEC_BRANCH);
 	url.searchParams.set("event", "push");
 	url.searchParams.set("per_page", "100");
 	const response = await fetch(url, {
@@ -119,20 +127,27 @@ export interface ReleaseCheck {
 }
 
 /**
- * Checks one commit: it must be reachable from origin/xsec, and the newest xsec CI
- * push run on it must have succeeded. A commit xsec does not contain is refused
- * without listing its runs.
+ * Checks one commit: a release branch must contain it, and the newest xsec CI push
+ * run on it there must have succeeded. A commit no release branch contains is
+ * refused without listing its runs.
  */
 export async function checkReleaseCommit(check: ReleaseCheck): Promise<ReleaseDecision> {
 	const sha = await resolveCommit(check.commit, check.cwd);
 	if (!sha) throw new Error(`${check.commit} is not a commit of this clone`);
-	const xsecTip = await resolveCommit(`origin/${XSEC_BRANCH}`, check.cwd);
-	if (!xsecTip) throw new Error(`origin/${XSEC_BRANCH} is not fetched`);
-	const reachableFromXsec = await isAncestor(sha, xsecTip, check.cwd);
-	const runs = reachableFromXsec
-		? await listXsecCiRuns({ apiUrl: check.apiUrl, repository: check.repository, token: check.token, sha })
-		: [];
-	return decideRelease({ sha, reachableFromXsec, runs });
+	const branches: string[] = [];
+	for (const branch of RELEASE_BRANCHES) {
+		const tip = await resolveCommit(`origin/${branch}`, check.cwd);
+		if (!tip) {
+			if (branch === XSEC_BRANCH) throw new Error(`origin/${branch} is not fetched`);
+			continue;
+		}
+		if (await isAncestor(sha, tip, check.cwd)) branches.push(branch);
+	}
+	const runs =
+		branches.length > 0
+			? await listXsecCiRuns({ apiUrl: check.apiUrl, repository: check.repository, token: check.token, sha })
+			: [];
+	return decideRelease({ sha, branches, runs });
 }
 
 async function main(): Promise<void> {

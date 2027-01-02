@@ -24,7 +24,7 @@
  * in-process); `task.workerThreads` is read live on every placement.
  */
 import { MessageChannel } from "node:worker_threads";
-import { getProjectDir, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
@@ -581,7 +581,8 @@ export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | und
 			},
 		});
 		processPool = pool;
-		postmortem.register("subagent-worker-pool", () => pool.dispose(), { exitOnly: true });
+		// No exit cleanup (xsec): terminating workers while sessions tear down leaves the commands
+		// their subagents started running. The threads end with the process.
 	}
 	return processPool;
 }

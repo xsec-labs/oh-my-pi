@@ -110,3 +110,5 @@ packages/coding-agent/src/task/spawn-run.ts 5 packages/coding-agent/test/task/sp
 packages/coding-agent/src/session/session-loader.ts 6 packages/coding-agent/test/session-loader-*.test.ts packages/coding-agent/test/session/session-loader-*.test.ts
 # Background commands for an ACP host (src/xsec/jobs.ts): onJobListed reports a job joining the background listings, a subagent's or a worker thread's included, which no session event of the host's session does.
 packages/coding-agent/src/async/job-manager.ts 15 packages/coding-agent/test/async-job-manager.test.ts
+# A terminated worker can no longer kill the commands its subagents started, so the pool gets no exit cleanup (test/xsec/engine-exit-jobs.test.ts).
+packages/coding-agent/src/thread/subagent-worker.ts 5 packages/coding-agent/test/thread/subagent-worker.test.ts packages/coding-agent/test/thread/executor-routing.test.ts

@@ -620,9 +620,7 @@ export class SubagentHub {
 	async #startWatch(watch: Watch, agent: TrackedAgent): Promise<void> {
 		if (watch.closed) return;
 		const ref = this.#ref(watch.agentId);
-		if (ref?.session) {
-			this.#attach(watch, ref.session);
-		} else {
+		if (!ref?.session || !(await this.#attach(watch, ref.session))) {
 			const sessionFile = ref?.sessionFile ?? agent.sessionFile;
 			if (sessionFile) {
 				try {
@@ -655,7 +653,10 @@ export class SubagentHub {
 	#syncWatch(watch: Watch): void {
 		if (!watch.ready) return;
 		const session = this.#ref(watch.agentId)?.session;
-		if (session && session !== watch.session) this.#attach(watch, session);
+		if (!session || session === watch.session) return;
+		void this.#attach(watch, session).catch(error =>
+			logger.warn("Failed to follow a subagent's session", { agentId: watch.agentId, error: String(error) }),
+		);
 	}
 
 	#useSecrets(watch: Watch, session: AgentSessionHandle | undefined): void {
@@ -669,10 +670,34 @@ export class SubagentHub {
 		};
 	}
 
-	/** Subscribes and sends what the session already holds, in one step, so nothing is lost or repeated. */
-	#attach(watch: Watch, session: AgentSessionHandle): void {
+	/**
+	 * Subscribes and sends what the session already holds, in one step, so nothing is lost or repeated.
+	 * False when the session went away first, so nothing was sent.
+	 */
+	async #attach(watch: Watch, session: AgentSessionHandle): Promise<boolean> {
 		watch.unsubscribe?.();
+		watch.unsubscribe = undefined;
 		watch.session = session;
+		// A worker-homed session is a mirror that gets its transcript only while watched, some time
+		// after the watch starts: watch it first, and read once the transcript is here.
+		let release: (() => void) | undefined;
+		if (!isLocalAgentSession(session) && isAgentViewSession(session)) {
+			release = session.subscribe(() => {});
+			try {
+				// Answered by the worker after it has sent what the watch asked for.
+				await session.settleInFlightMessagePersistence();
+			} catch (error) {
+				release();
+				if (watch.session === session) watch.session = undefined;
+				logger.warn("Failed to watch a subagent's session", { agentId: watch.agentId, error: String(error) });
+				return false;
+			}
+			// Unwatched, or revived as another session, meanwhile.
+			if (watch.closed || watch.session !== session) {
+				release();
+				return true;
+			}
+		}
 		watch.live = undefined;
 		this.#useSecrets(watch, session);
 		const cwd = session.sessionManager.getCwd();
@@ -689,6 +714,8 @@ export class SubagentHub {
 		let unwritten = held.length;
 		while (unwritten > 0 && !watch.seen.has(messageKey(held[unwritten - 1]))) unwritten--;
 		for (const message of held.slice(unwritten)) this.#sendMessage(watch, message, cwd);
+		release?.();
+		return true;
 	}
 
 	/** Sends a whole message, through the same conversion as a loaded session's history. */

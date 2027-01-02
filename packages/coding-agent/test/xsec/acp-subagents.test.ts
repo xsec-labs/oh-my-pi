@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import type { AssistantMessage, Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core/types";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -19,7 +20,7 @@ import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
@@ -106,6 +107,7 @@ interface WatchUpdate {
 	watchId: string;
 	seq: number;
 	update: SessionUpdate | { historyDone: true };
+	origin?: string;
 }
 
 interface Host {
@@ -179,6 +181,7 @@ async function createHost(script: Script): Promise<Host & { parentRequests: stri
 		"task.workerThreads": 0,
 		"task.agentIdleTtlMs": 0,
 		"compaction.enabled": false,
+		"compaction.keepRecentTokens": 1,
 		"retry.enabled": false,
 		"todo.enabled": false,
 		"todo.reminders": false,
@@ -266,6 +269,14 @@ async function spawnSubagents(script: Script) {
 		host.call<{ accepted: boolean }>("_xsec/subagent/message", { sessionId, agentId, messageId, text });
 	const watch = (agentId: string) => host.call<{ watchId: string }>("_xsec/subagent/watch", { sessionId, agentId });
 	return { ...host, sessionId, list, stop, message, watch };
+}
+
+/** Who wrote each user message a watch received, in order. */
+function origins(updates: WatchUpdate[], watchId: string): Array<string | undefined> {
+	return updates
+		.filter(entry => entry.watchId === watchId && "sessionUpdate" in entry.update)
+		.filter(entry => "sessionUpdate" in entry.update && entry.update.sessionUpdate === "user_message_chunk")
+		.map(entry => entry.origin);
 }
 
 /** The transcript a watch received, one line per message chunk or tool call. */
@@ -374,7 +385,8 @@ describe("_xsec/subagent", () => {
 				"messageId" in entry.update &&
 				entry.update.messageId === "m-1",
 		);
-		expect(echo).toBeDefined();
+		expect(echo?.origin).toBe("user");
+		expect(origins(host.updates, watchId)).toEqual(["assignment", "user"]);
 	}, 30_000);
 
 	// The run a message starts has no spawning job to cancel, and its model is between calls.
@@ -398,6 +410,9 @@ describe("_xsec/subagent", () => {
 			const { watchId } = await host.watch("ALPHA");
 			await host.message("ALPHA", "m-1", "carry on");
 			await host.until(() => transcript(host.updates, watchId).includes("tool_call hold-1"));
+			await host.until(() => host.agents.get("ALPHA")?.currentTool === "bash");
+			// The model gave no intent, so there is no activity to show in its words.
+			expect(host.agents.get("ALPHA")?.activity).toBeUndefined();
 			const parentRequests = host.parentRequests.length;
 
 			expect(await host.stop("ALPHA")).toEqual({ stopped: true });
@@ -525,6 +540,13 @@ describe("_xsec/subagent", () => {
 		await first.until(() => first.agents.get("ALPHA")?.status === "done");
 		await AsyncJobManager.instance()?.waitForAll();
 		await AsyncJobManager.instance()?.drainDeliveries();
+		// A later turn, then a compaction: the model keeps a summary, the user keeps the conversation.
+		await first.message("ALPHA", "m-0", "and now?");
+		await AgentRegistry.global().get("ALPHA")?.session?.waitForIrcReplies();
+		await (AgentRegistry.global().get("ALPHA")?.session as AgentSession | undefined)?.compact();
+		const live = await first.watch("ALPHA");
+		await first.until(() => transcript(first.updates, live.watchId).includes("historyDone"));
+		expect(transcript(first.updates, live.watchId)).toContain("agent_message_chunk: ALPHA findings");
 		await first.agent.dispose();
 		await AgentLifecycleManager.global().dispose();
 		AgentLifecycleManager.resetGlobalForTests();
@@ -543,10 +565,18 @@ describe("_xsec/subagent", () => {
 			agentId: "ALPHA",
 		});
 		await host.until(() => transcript(host.updates, watchId).includes("historyDone"));
+		// Read from disk: the agent has no session yet.
+		expect(transcript(host.updates, watchId)).toContain("agent_message_chunk: ALPHA findings");
 		await host.call("_xsec/subagent/message", { sessionId, agentId: "ALPHA", messageId: "m-1", text: "and now?" });
-		await host.until(() => transcript(host.updates, watchId).includes("agent_message_chunk: still here"));
+		await host.until(() => {
+			const lines = transcript(host.updates, watchId);
+			const asked = lines.filter(line => line === "user_message_chunk: and now?").length;
+			return asked === 2 && lines.at(-1)?.startsWith("agent_message_chunk") === true;
+		});
 		const lines = transcript(host.updates, watchId);
-		expect(lines.filter(line => line === "user_message_chunk: and now?")).toHaveLength(1);
+		expect(lines.filter(line => line === "agent_message_chunk: ALPHA findings")).toHaveLength(1);
+		expect(lines.filter(line => line === "user_message_chunk: and now?")).toHaveLength(2);
+		expect(origins(host.updates, watchId)).toEqual(["assignment", "user", "user"]);
 		expect(lines.filter(line => line.startsWith("user_message_chunk") && line.includes("ALPHA"))).toHaveLength(1);
 	}, 30_000);
 
@@ -555,6 +585,56 @@ describe("_xsec/subagent", () => {
 		const host = await createHost({ spawn: [], child: async () => ({ content: ["unused"] }) });
 		const { sessionId } = await host.agent.newSession({ cwd, mcpServers: [] });
 		await expect(host.call("_xsec/subagent/list", { sessionId })).rejects.toMatchObject({ code: -32601 });
+	}, 30_000);
+
+	it("labels what other agents and the harness wrote", async () => {
+		const message = (role: string, fields: Record<string, unknown>, timestamp: number) =>
+			({ role, content: "x", timestamp, ...fields }) as unknown as AgentMessage;
+		const held = [
+			message("user", { attribution: "agent" }, 1),
+			message("developer", { attribution: "agent" }, 2),
+			message("custom", { customType: "irc:incoming", attribution: "agent" }, 3),
+			message("user", { attribution: "agent" }, 4),
+			message("custom", { customType: "async-result", attribution: "agent" }, 5),
+			message("user", { attribution: "user" }, 6),
+		];
+		const updates: WatchUpdate[] = [];
+		const done = Promise.withResolvers<void>();
+		AgentRegistry.global().register({
+			id: "Talker",
+			displayName: "task",
+			kind: "sub",
+			parentId: "Parent",
+			status: "idle",
+			session: {
+				messages: held,
+				sessionManager: { getCwd: () => cwd },
+				subscribe: () => () => {},
+			} as never,
+		});
+		const parent = {
+			getAgentId: () => "Parent",
+			obfuscator: undefined,
+			sessionManager: { getSessionFile: () => undefined, getCwd: () => cwd },
+		} as never;
+		registerSubagentWiring(parent, { eventBus: new EventBus(), idleTtlMs: 0 });
+		const connection = {
+			extNotification: async (method: string, params: Record<string, unknown>) => {
+				if (method !== "_xsec/subagent/update") return;
+				const entry = params as unknown as WatchUpdate;
+				if ("historyDone" in entry.update) done.resolve();
+				else updates.push(entry);
+			},
+		};
+		const hub = createSubagentHub("s", parent, connection, new BlobStore(root), () => [
+			{ sessionId: "s", update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "x" } } },
+		]);
+		if (!hub) throw new Error("expected a hub");
+		cleanups.push(() => hub.dispose());
+		const watchId = await hub.watch("Talker");
+		await done.promise;
+
+		expect(origins(updates, watchId)).toEqual(["assignment", "system", "agent", "agent", "system", "user"]);
 	}, 30_000);
 
 	it("sends what a message already holds when a watch starts while it streams", async () => {

@@ -25,7 +25,7 @@ import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/per
 import { deobfuscateAgentMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
-import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
+import { type AgentSessionHandle, isAgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
 import type { PromptOptions } from "../session/agent-session-types";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -61,6 +61,12 @@ const RESULT_MAX_CHARS = 16_000;
 
 export type SubagentStatus = "queued" | "running" | "done" | "failed" | "stopped";
 
+/**
+ * Who wrote a `user_message_chunk` of a subagent's transcript: the task it was spawned with, the
+ * host's user, another agent, or the harness (reminders and notices).
+ */
+export type SubagentMessageOrigin = "assignment" | "user" | "agent" | "system";
+
 export interface SubagentInfo {
 	id: string;
 	name: string;
@@ -73,8 +79,10 @@ export interface SubagentInfo {
 	startedAt?: number;
 	endedAt?: number;
 	error?: string;
-	/** What a running agent is doing now. */
+	/** What a running agent says it is doing; absent when it said nothing. */
 	activity?: string;
+	/** The tool a running agent is executing. */
+	currentTool?: string;
 	toolCount: number;
 	contextTokens?: number;
 	contextWindow?: number;
@@ -131,6 +139,8 @@ interface Watch {
 	toolCallIds: Set<string>;
 	toolArgs: Map<string, unknown>;
 	finishedTools: Set<string>;
+	/** The spawn's task was sent; later messages are not it. */
+	assignmentSent: boolean;
 	/** Host messages whose `messageId` an echo already used. */
 	echoed: Set<string>;
 	/** The assistant message being streamed. */
@@ -199,6 +209,17 @@ function messageText(message: AgentMessage): string {
 	if (!("content" in message)) return "";
 	if (typeof message.content === "string") return message.content;
 	return message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
+}
+
+/** The origin of a message replayed as a user message. The spawn's task is the caller's to tell apart. */
+function originOf(message: AgentMessage): Exclude<SubagentMessageOrigin, "assignment"> {
+	if (message.role === "user") return message.attribution === "agent" ? "agent" : "user";
+	if (message.role === "custom" || message.role === "hookMessage") {
+		// `irc:*` are the messages agents send each other.
+		if (message.customType.startsWith("irc:")) return "agent";
+		return message.attribution === "user" ? "user" : "system";
+	}
+	return "system";
 }
 
 /** How a run that left only its transcript ended. */
@@ -276,6 +297,7 @@ export class SubagentHub {
 			toolCallIds: new Set(),
 			toolArgs: new Map(),
 			finishedTools: new Set(),
+			assignmentSent: false,
 			echoed: new Set(),
 			closed: false,
 		};
@@ -472,6 +494,7 @@ export class SubagentHub {
 			info.status = payload.status === "completed" ? "done" : payload.status === "failed" ? "failed" : "stopped";
 			info.endedAt = Date.now();
 			info.activity = undefined;
+			info.currentTool = undefined;
 			info.error = this.#restoreText(payload.error);
 			if (info.status !== "failed") this.#readResult(agent);
 		}
@@ -489,8 +512,8 @@ export class SubagentHub {
 		info.model = progress.resolvedModel ?? info.model;
 		info.assignment ??= this.#restoreText(payload.assignment);
 		if (info.status === "running") {
-			const activity = progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
-			info.activity = this.#restoreText(activity);
+			info.activity = this.#restoreText(progress.lastIntent);
+			info.currentTool = progress.currentTool;
 		}
 		this.#markDirty(progress.id);
 		this.#syncWatches(progress.id);
@@ -603,7 +626,7 @@ export class SubagentHub {
 			const sessionFile = ref?.sessionFile ?? agent.sessionFile;
 			if (sessionFile) {
 				try {
-					const messages = await loadSessionMessagesReadOnly(sessionFile);
+					const messages = await loadSessionMessagesReadOnly(sessionFile, true);
 					if (watch.closed) return;
 					this.#useSecrets(watch, undefined);
 					const cwd = this.#session.sessionManager.getCwd();
@@ -654,7 +677,18 @@ export class SubagentHub {
 		this.#useSecrets(watch, session);
 		const cwd = session.sessionManager.getCwd();
 		watch.unsubscribe = session.subscribe(event => this.#onEvent(watch, event, cwd));
-		for (const message of session.messages) this.#sendMessage(watch, message, cwd);
+		// The whole transcript: what a compaction took from the model's context is still the user's to read.
+		// A worker's peer handle has no transcript; the hub runs where the handle is a local or mirrored session.
+		const written = isAgentViewSession(session)
+			? session.buildTranscriptSessionContext({ collapseCompactedHistory: false, keepInFlightToolCalls: true })
+					.messages
+			: [];
+		for (const message of written) this.#sendMessage(watch, message, cwd);
+		// A message that has ended but is not written yet is only in the context's tail.
+		const held = session.messages;
+		let unwritten = held.length;
+		while (unwritten > 0 && !watch.seen.has(messageKey(held[unwritten - 1]))) unwritten--;
+		for (const message of held.slice(unwritten)) this.#sendMessage(watch, message, cwd);
 	}
 
 	/** Sends a whole message, through the same conversion as a loaded session's history. */
@@ -675,11 +709,15 @@ export class SubagentHub {
 			}
 		}
 		const messageId = message.role === "user" ? this.#echoId(watch, messageText(restored)) : undefined;
+		let origin: SubagentMessageOrigin = originOf(message);
+		// The first prompt a parent agent gave is the task it spawned this agent with.
+		if (message.role === "user" && origin === "agent" && !watch.assignmentSent) {
+			watch.assignmentSent = true;
+			origin = "assignment";
+		}
 		for (const { update } of this.#host.replay(restored, cwd, watch.toolCallIds, watch.toolArgs)) {
-			this.#push(
-				watch,
-				messageId && update.sessionUpdate === "user_message_chunk" ? { ...update, messageId } : update,
-			);
+			if (update.sessionUpdate !== "user_message_chunk") this.#push(watch, update);
+			else this.#push(watch, messageId ? { ...update, messageId } : update, origin);
 		}
 	}
 
@@ -783,13 +821,15 @@ export class SubagentHub {
 		}
 	}
 
-	#push(watch: Watch, update: SessionUpdate | { historyDone: true }): void {
+	/** `origin` goes with every user message, and only those. */
+	#push(watch: Watch, update: SessionUpdate | { historyDone: true }, origin?: SubagentMessageOrigin): void {
 		const params = {
 			sessionId: this.#sessionId,
 			agentId: watch.agentId,
 			watchId: watch.id,
 			seq: ++watch.seq,
 			update,
+			...(origin && { origin }),
 		};
 		watch.delivery = watch.delivery
 			.then(() => (watch.closed ? undefined : this.#host.notify(SUBAGENT_UPDATE_METHOD, params)))
